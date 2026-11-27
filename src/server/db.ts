@@ -121,6 +121,7 @@ export class BlackboardDB {
         role TEXT NOT NULL,
         harness TEXT NOT NULL,
         model TEXT NOT NULL DEFAULT '',
+        reasoning_effort TEXT NOT NULL DEFAULT '',
         permission_mode TEXT NOT NULL DEFAULT '',
         extra_args_json TEXT NOT NULL DEFAULT '[]',
         system_prompt TEXT NOT NULL DEFAULT '',
@@ -270,6 +271,11 @@ export class BlackboardDB {
         created_at TEXT NOT NULL
       );
     `);
+
+    const agentCols = this.db.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>;
+    if (!agentCols.some((c) => c.name === 'reasoning_effort')) {
+      this.db.exec("ALTER TABLE agents ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   ensureDefaultProject(defaultWorkspaceDir: string): Project {
@@ -288,7 +294,8 @@ export class BlackboardDB {
       name: 'Reviewer (Droid / Claude)',
       role: 'reviewer',
       harness: 'droid',
-      model: 'claude-opus-4-6',
+      model: 'claude-opus-5-5',
+      reasoningEffort: 'high',
       permissionMode: 'medium',
       systemPrompt:
         '你是独立科研审查员。负责审查研究假设与实验设计、提出质疑与改进建议，并在实验完成后独立复核正/负结果与证据文件。绝不越权修改已冻结方案。',
@@ -301,6 +308,7 @@ export class BlackboardDB {
       role: 'executor',
       harness: 'codex',
       model: '',
+      reasoningEffort: 'high',
       permissionMode: 'approve-for-me',
       systemPrompt:
         '你是科研实验执行者。严格按照已冻结方案和授权边界编写代码、运行实验或登记长耗时实验 Job。若低分、空召回或假设被否定，如实标记为 negative 结果交由复审，禁止擅自更改冻结实验设计。',
@@ -332,6 +340,7 @@ export class BlackboardDB {
       role: String(row.role),
       harness: String(row.harness) as HarnessType,
       model: String(row.model ?? ''),
+      reasoningEffort: String(row.reasoning_effort ?? ''),
       permissionMode: String(row.permission_mode ?? ''),
       extraArgs: parseJsonArray(row.extra_args_json),
       systemPrompt: String(row.system_prompt ?? ''),
@@ -618,6 +627,7 @@ export class BlackboardDB {
     role: string;
     harness: HarnessType;
     model?: string;
+    reasoningEffort?: string;
     permissionMode?: string;
     extraArgs?: string[];
     systemPrompt?: string;
@@ -626,8 +636,8 @@ export class BlackboardDB {
     const ts = nowIso();
     this.db
       .prepare(
-        `INSERT INTO agents (id, project_id, name, role, harness, model, permission_mode, extra_args_json, system_prompt, native_session_id, status, last_error, last_run_id, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'sleeping', NULL, NULL, ?)`
+        `INSERT INTO agents (id, project_id, name, role, harness, model, reasoning_effort, permission_mode, extra_args_json, system_prompt, native_session_id, status, last_error, last_run_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'sleeping', NULL, NULL, ?)`
       )
       .run(
         id,
@@ -636,6 +646,7 @@ export class BlackboardDB {
         input.role,
         input.harness,
         input.model ?? '',
+        input.reasoningEffort ?? '',
         input.permissionMode ?? (input.harness === 'droid' ? 'medium' : 'approve-for-me'),
         JSON.stringify(input.extraArgs ?? []),
         input.systemPrompt ?? '',
@@ -651,6 +662,7 @@ export class BlackboardDB {
       role: string;
       harness: HarnessType;
       model: string;
+      reasoningEffort: string;
       permissionMode: string;
       extraArgs: string[];
       systemPrompt: string;
@@ -666,7 +678,7 @@ export class BlackboardDB {
     this.db
       .prepare(
         `UPDATE agents
-         SET name = ?, role = ?, harness = ?, model = ?, permission_mode = ?, extra_args_json = ?, system_prompt = ?, native_session_id = ?, status = ?, last_error = ?, last_run_id = ?, updated_at = ?
+         SET name = ?, role = ?, harness = ?, model = ?, reasoning_effort = ?, permission_mode = ?, extra_args_json = ?, system_prompt = ?, native_session_id = ?, status = ?, last_error = ?, last_run_id = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
@@ -674,6 +686,7 @@ export class BlackboardDB {
         patch.role ?? existing.role,
         patch.harness ?? existing.harness,
         patch.model ?? existing.model,
+        patch.reasoningEffort ?? existing.reasoningEffort,
         patch.permissionMode ?? existing.permissionMode,
         patch.extraArgs ? JSON.stringify(patch.extraArgs) : JSON.stringify(existing.extraArgs),
         patch.systemPrompt ?? existing.systemPrompt,

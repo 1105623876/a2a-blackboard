@@ -33,6 +33,7 @@ export const api = {
     role: string;
     harness: string;
     model: string;
+    reasoningEffort: string;
     permissionMode: string;
     systemPrompt: string;
   }) => request('/api/agents', { method: 'POST', body: JSON.stringify(body) }),

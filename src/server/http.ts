@@ -168,7 +168,8 @@ export async function startBlackboardHttpServer(opts: {
           name: 'Reviewer (Droid / Claude)',
           role: 'reviewer',
           harness: 'droid',
-          model: 'claude-opus-4-6',
+          model: 'claude-opus-5-5',
+          reasoningEffort: 'high',
           permissionMode: 'medium',
         });
         db.createAgent({
@@ -178,6 +179,7 @@ export async function startBlackboardHttpServer(opts: {
           role: 'executor',
           harness: 'codex',
           model: '',
+          reasoningEffort: 'high',
           permissionMode: 'approve-for-me',
         });
         getEngine().invalidate(project.id);
@@ -242,6 +244,7 @@ export async function startBlackboardHttpServer(opts: {
           role,
           harness,
           model: typeof body.model === 'string' ? body.model : '',
+          reasoningEffort: typeof body.reasoningEffort === 'string' ? body.reasoningEffort : '',
           permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode : undefined,
           systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : '',
         });
@@ -285,6 +288,8 @@ export async function startBlackboardHttpServer(opts: {
           role: typeof body.role === 'string' ? body.role : undefined,
           harness: typeof body.harness === 'string' ? (body.harness as HarnessType) : undefined,
           model: typeof body.model === 'string' ? body.model : undefined,
+          reasoningEffort:
+            typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined,
           permissionMode:
             typeof body.permissionMode === 'string' ? body.permissionMode : undefined,
           systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : undefined,

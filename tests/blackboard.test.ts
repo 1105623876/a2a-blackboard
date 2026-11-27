@@ -3,10 +3,13 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { BlackboardDB } from '../src/server/db.js';
+import { buildCodexArgs } from '../src/server/drivers/codex.js';
+import { buildDroidArgs } from '../src/server/drivers/droid.js';
 import { MockDriver } from '../src/server/drivers/mock.js';
 import { startBlackboardApp } from '../src/server/index.js';
 import {
@@ -431,9 +434,209 @@ test('E2E mocked workflow via HTTP + Streamable HTTP MCP + Watcher + maxAutoHops
     });
     assert.equal(eraseMsgRes.status, 200);
     assert.equal(runtime.db.listMessages(project.id).find((m) => m.id === firstMsg.id)?.resolved, true);
+
+    // 6. Verify PATCH /api/agents/:id persists model, reasoningEffort, and systemPrompt.
+    const patchRes = await fetch(`${baseUrl}/api/agents/${executor.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gpt-6.2-astra',
+        reasoningEffort: 'max',
+        systemPrompt: 'Follow frozen protocol strictly.',
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const updatedExec = runtime.db.getAgent(executor.id)!;
+    assert.equal(updatedExec.model, 'gpt-6.2-astra');
+    assert.equal(updatedExec.reasoningEffort, 'max');
+    assert.equal(updatedExec.systemPrompt, 'Follow frozen protocol strictly.');
   } finally {
     await runtime.close();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
   }
+});
+
+test('legacy SQLite DB migrates reasoning_effort and default seeded agents use expected profiles', () => {
+  const home = makeTempDir('bb-mig-');
+  const workspace = makeTempDir('bb-mig-ws-');
+  try {
+    const rawDb = new DatabaseSync(path.join(home, 'blackboard.db'));
+    rawDb.exec(`
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        goal TEXT NOT NULL DEFAULT '',
+        workspace_dir TEXT NOT NULL,
+        mirror_in_workspace INTEGER NOT NULL DEFAULT 0,
+        stage TEXT NOT NULL DEFAULT 'exploring',
+        max_auto_hops INTEGER NOT NULL DEFAULT 2,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE agents (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        model TEXT NOT NULL DEFAULT '',
+        permission_mode TEXT NOT NULL DEFAULT '',
+        extra_args_json TEXT NOT NULL DEFAULT '[]',
+        system_prompt TEXT NOT NULL DEFAULT '',
+        native_session_id TEXT,
+        status TEXT NOT NULL DEFAULT 'sleeping',
+        last_error TEXT,
+        last_run_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    rawDb.close();
+
+    const db = new BlackboardDB(home);
+    const cols = db.db.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>;
+    assert.ok(cols.some((c) => c.name === 'reasoning_effort'));
+
+    const project = db.ensureDefaultProject(workspace);
+    const reviewer = db.findAgentByRole(project.id, 'reviewer')!;
+    const executor = db.findAgentByRole(project.id, 'executor')!;
+    assert.equal(reviewer.model, 'claude-opus-5-5');
+    assert.equal(reviewer.reasoningEffort, 'high');
+    assert.equal(reviewer.permissionMode, 'medium');
+    assert.equal(executor.model, '');
+    assert.equal(executor.reasoningEffort, 'high');
+    assert.equal(executor.permissionMode, 'approve-for-me');
+    db.close();
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('buildDroidArgs and buildCodexArgs inject model, reasoningEffort, and systemPrompt cleanly', () => {
+  const baseReq = {
+    runId: 'run_1',
+    projectId: 'proj_1',
+    triggerEvent: 'test',
+    workspaceDir: '/tmp/ws',
+    prompt: 'hello',
+    mcpHttpUrl: 'http://127.0.0.1:4310/mcp',
+    mcpStdioEntryPath: '/tmp/mcp-stdio.js',
+    serverPort: 4310,
+    logPath: '/tmp/run.jsonl',
+  };
+
+  const droidFresh = buildDroidArgs({
+    ...baseReq,
+    agent: {
+      id: 'rev',
+      projectId: 'proj_1',
+      name: 'Reviewer',
+      role: 'reviewer',
+      harness: 'droid',
+      model: 'claude-opus-5-5',
+      reasoningEffort: 'high',
+      permissionMode: 'medium',
+      extraArgs: [],
+      systemPrompt: 'Independent reviewer',
+      nativeSessionId: null,
+      status: 'sleeping',
+      lastError: null,
+      lastRunId: null,
+      updatedAt: '',
+    },
+  });
+  assert.deepEqual(droidFresh, [
+    'exec',
+    '--cwd',
+    '/tmp/ws',
+    '-o',
+    'stream-json',
+    '--auto',
+    'medium',
+    '-m',
+    'claude-opus-5-5',
+    '-r',
+    'high',
+    '--append-system-prompt',
+    'Independent reviewer',
+  ]);
+
+  const droidResume = buildDroidArgs({
+    ...baseReq,
+    agent: {
+      id: 'rev',
+      projectId: 'proj_1',
+      name: 'Reviewer',
+      role: 'reviewer',
+      harness: 'droid',
+      model: 'claude-opus-5-5',
+      reasoningEffort: 'high',
+      permissionMode: 'medium',
+      extraArgs: [],
+      systemPrompt: 'Independent reviewer',
+      nativeSessionId: 'sess_abc',
+      status: 'sleeping',
+      lastError: null,
+      lastRunId: null,
+      updatedAt: '',
+    },
+  });
+  assert.ok(droidResume.includes('-s'));
+  assert.ok(droidResume.includes('sess_abc'));
+  assert.ok(!droidResume.includes('--append-system-prompt'));
+
+  const codexFresh = buildCodexArgs({
+    ...baseReq,
+    agent: {
+      id: 'exec',
+      projectId: 'proj_1',
+      name: 'Executor',
+      role: 'executor',
+      harness: 'codex',
+      model: '',
+      reasoningEffort: 'high',
+      permissionMode: 'approve-for-me',
+      extraArgs: [],
+      systemPrompt: 'Strict research executor',
+      nativeSessionId: null,
+      status: 'sleeping',
+      lastError: null,
+      lastRunId: null,
+      updatedAt: '',
+    },
+  });
+  assert.ok(codexFresh.includes('--approve-for-me'));
+  assert.ok(!codexFresh.includes('-m'));
+  assert.ok(codexFresh.includes('model_reasoning_effort="high"'));
+  assert.ok(codexFresh.includes('developer_instructions="Strict research executor"'));
+  assert.ok(!codexFresh.includes('resume'));
+
+  const codexResumeAstra = buildCodexArgs({
+    ...baseReq,
+    agent: {
+      id: 'exec',
+      projectId: 'proj_1',
+      name: 'Executor',
+      role: 'executor',
+      harness: 'codex',
+      model: 'gpt-6.2-astra',
+      reasoningEffort: 'max',
+      permissionMode: 'approve-for-me',
+      extraArgs: [],
+      systemPrompt: 'Strict research executor',
+      nativeSessionId: 'thr_xyz',
+      status: 'sleeping',
+      lastError: null,
+      lastRunId: null,
+      updatedAt: '',
+    },
+  });
+  assert.ok(codexResumeAstra.includes('-m'));
+  assert.ok(codexResumeAstra.includes('gpt-6.2-astra'));
+  assert.ok(codexResumeAstra.includes('model_reasoning_effort="max"'));
+  assert.ok(codexResumeAstra.includes('developer_instructions="Strict research executor"'));
+  assert.ok(codexResumeAstra.includes('resume'));
+  assert.ok(codexResumeAstra.includes('thr_xyz'));
 });

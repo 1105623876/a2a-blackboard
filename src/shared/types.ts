@@ -73,6 +73,7 @@ export interface AgentConfig {
   role: string;
   harness: HarnessType;
   model: string;
+  reasoningEffort: string;
   permissionMode: string;
   extraArgs: string[];
   systemPrompt: string;

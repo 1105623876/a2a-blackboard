@@ -3,6 +3,37 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import readline from 'node:readline';
 import type { DriverTurnRequest, DriverTurnResult, HarnessDriver } from './types.js';
 
+export function buildDroidArgs(req: DriverTurnRequest): string[] {
+  const { agent, workspaceDir } = req;
+  const args: string[] = ['exec', '--cwd', workspaceDir, '-o', 'stream-json'];
+
+  const perm = agent.permissionMode.trim() || 'medium';
+  if (perm === 'skip-permissions-unsafe') {
+    args.push('--skip-permissions-unsafe');
+  } else if (perm === 'low' || perm === 'medium' || perm === 'high') {
+    args.push('--auto', perm);
+  } else if (perm !== 'read-only') {
+    args.push('--auto', 'medium');
+  }
+
+  if (agent.model.trim()) {
+    args.push('-m', agent.model.trim());
+  }
+  if (agent.reasoningEffort.trim()) {
+    args.push('-r', agent.reasoningEffort.trim());
+  }
+  if (agent.nativeSessionId) {
+    args.push('-s', agent.nativeSessionId);
+  }
+  if (agent.systemPrompt.trim() && !agent.nativeSessionId) {
+    args.push('--append-system-prompt', agent.systemPrompt.trim());
+  }
+  if (agent.extraArgs.length > 0) {
+    args.push(...agent.extraArgs);
+  }
+  return args;
+}
+
 export class DroidDriver implements HarnessDriver {
   public readonly kind = 'droid' as const;
   private active = new Map<string, ChildProcess>();
@@ -16,29 +47,7 @@ export class DroidDriver implements HarnessDriver {
 
   async runTurn(req: DriverTurnRequest): Promise<DriverTurnResult> {
     const { agent, workspaceDir } = req;
-    const args: string[] = ['exec', '--cwd', workspaceDir, '-o', 'stream-json'];
-
-    const perm = agent.permissionMode.trim() || 'medium';
-    if (perm === 'skip-permissions-unsafe') {
-      args.push('--skip-permissions-unsafe');
-    } else if (perm === 'low' || perm === 'medium' || perm === 'high') {
-      args.push('--auto', perm);
-    } else if (perm !== 'read-only') {
-      args.push('--auto', 'medium');
-    }
-
-    if (agent.model.trim()) {
-      args.push('-m', agent.model.trim());
-    }
-    if (agent.nativeSessionId) {
-      args.push('-s', agent.nativeSessionId);
-    }
-    if (agent.systemPrompt.trim() && !agent.nativeSessionId) {
-      args.push('--append-system-prompt', agent.systemPrompt.trim());
-    }
-    if (agent.extraArgs.length > 0) {
-      args.push(...agent.extraArgs);
-    }
+    const args = buildDroidArgs(req);
 
     const logStream = fs.createWriteStream(req.logPath, { flags: 'a' });
     logStream.write(

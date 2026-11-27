@@ -3,6 +3,61 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import readline from 'node:readline';
 import type { DriverTurnRequest, DriverTurnResult, HarnessDriver } from './types.js';
 
+export function buildCodexArgs(req: DriverTurnRequest): string[] {
+  const { agent, workspaceDir } = req;
+  const isResume = Boolean(agent.nativeSessionId);
+
+  const globalFlags: string[] = [];
+  if (agent.permissionMode === 'danger-full-access') {
+    globalFlags.push('--dangerously-bypass-approvals-and-sandbox');
+  } else if (agent.permissionMode === 'read-only') {
+    globalFlags.push('-s', 'read-only', '-a', 'never');
+  } else {
+    globalFlags.push('--approve-for-me');
+  }
+
+  if (agent.model.trim()) {
+    globalFlags.push('-m', agent.model.trim());
+  }
+
+  // Inject local Blackboard MCP and optional effort/instructions at process scope without mutating ~/.codex/config.toml.
+  const stdioArgsToml = JSON.stringify([req.mcpStdioEntryPath]);
+  const mcpEnvToml = `{ BLACKBOARD_URL = ${JSON.stringify(`http://127.0.0.1:${req.serverPort}`)}, BLACKBOARD_AGENT_ID = ${JSON.stringify(agent.id)}, BLACKBOARD_PROJECT_ID = ${JSON.stringify(req.projectId)} }`;
+
+  const configArgs = [
+    '-c',
+    `mcp_servers.blackboard.command=${JSON.stringify(process.execPath)}`,
+    '-c',
+    `mcp_servers.blackboard.args=${stdioArgsToml}`,
+    '-c',
+    `mcp_servers.blackboard.env=${mcpEnvToml}`,
+    '-c',
+    'mcp_servers.blackboard.required=false',
+  ];
+
+  if (agent.reasoningEffort.trim()) {
+    configArgs.push('-c', `model_reasoning_effort=${JSON.stringify(agent.reasoningEffort.trim())}`);
+  }
+  if (agent.systemPrompt.trim()) {
+    configArgs.push('-c', `developer_instructions=${JSON.stringify(agent.systemPrompt.trim())}`);
+  }
+
+  const args: string[] = [
+    ...globalFlags,
+    '-C',
+    workspaceDir,
+    ...configArgs,
+    'exec',
+  ];
+
+  if (isResume && agent.nativeSessionId) {
+    args.push('resume', agent.nativeSessionId, '--json', '--skip-git-repo-check', ...agent.extraArgs, '-');
+  } else {
+    args.push('--json', '--skip-git-repo-check', ...agent.extraArgs, '-');
+  }
+  return args;
+}
+
 export class CodexDriver implements HarnessDriver {
   public readonly kind = 'codex' as const;
   private active = new Map<string, ChildProcess>();
@@ -16,50 +71,7 @@ export class CodexDriver implements HarnessDriver {
 
   async runTurn(req: DriverTurnRequest): Promise<DriverTurnResult> {
     const { agent, workspaceDir } = req;
-    const isResume = Boolean(agent.nativeSessionId);
-
-    const globalFlags: string[] = [];
-    if (agent.permissionMode === 'danger-full-access') {
-      globalFlags.push('--dangerously-bypass-approvals-and-sandbox');
-    } else if (agent.permissionMode === 'read-only') {
-      globalFlags.push('-s', 'read-only', '-a', 'never');
-    } else {
-      globalFlags.push('--approve-for-me');
-    }
-
-    if (agent.model.trim()) {
-      globalFlags.push('-m', agent.model.trim());
-    }
-
-    // Inject local Blackboard MCP at process scope without mutating ~/.codex/config.toml.
-    // Prefer stdio bridge bound to the exact agent ID + local server port so env & auth stay process-local.
-    const stdioArgsToml = JSON.stringify([req.mcpStdioEntryPath]);
-    const mcpEnvToml = `{ BLACKBOARD_URL = ${JSON.stringify(`http://127.0.0.1:${req.serverPort}`)}, BLACKBOARD_AGENT_ID = ${JSON.stringify(agent.id)}, BLACKBOARD_PROJECT_ID = ${JSON.stringify(req.projectId)} }`;
-
-    const configArgs = [
-      '-c',
-      `mcp_servers.blackboard.command=${JSON.stringify(process.execPath)}`,
-      '-c',
-      `mcp_servers.blackboard.args=${stdioArgsToml}`,
-      '-c',
-      `mcp_servers.blackboard.env=${mcpEnvToml}`,
-      '-c',
-      'mcp_servers.blackboard.required=false',
-    ];
-
-    const args: string[] = [
-      ...globalFlags,
-      '-C',
-      workspaceDir,
-      ...configArgs,
-      'exec',
-    ];
-
-    if (isResume && agent.nativeSessionId) {
-      args.push('resume', agent.nativeSessionId, '--json', '--skip-git-repo-check', ...agent.extraArgs, '-');
-    } else {
-      args.push('--json', '--skip-git-repo-check', ...agent.extraArgs, '-');
-    }
+    const args = buildCodexArgs(req);
 
     const logStream = fs.createWriteStream(req.logPath, { flags: 'a' });
     logStream.write(

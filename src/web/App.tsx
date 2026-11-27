@@ -84,6 +84,7 @@ export default function App() {
     role: 'reviewer',
     harness: 'droid',
     model: '',
+    reasoningEffort: 'high',
     permissionMode: 'medium',
     systemPrompt: '',
   });
@@ -186,6 +187,7 @@ export default function App() {
       role: agent.role,
       harness: agent.harness,
       model: agent.model,
+      reasoningEffort: agent.reasoningEffort,
       permissionMode: agent.permissionMode,
       systemPrompt: agent.systemPrompt,
     });
@@ -386,7 +388,8 @@ export default function App() {
                   name: 'New Agent',
                   role: 'reviewer',
                   harness: 'droid',
-                  model: 'claude-opus-4-6',
+                  model: 'claude-opus-5-5',
+                  reasoningEffort: 'high',
                   permissionMode: 'medium',
                   systemPrompt: '',
                 });
@@ -1001,7 +1004,7 @@ export default function App() {
             {drawerAgent && (
               <>
                 <div className="mono-muted">
-                  状态: {drawerAgent.status} · Session: {drawerAgent.nativeSessionId ?? '尚未建立'}
+                  状态: {drawerAgent.status} · 模型: {drawerAgent.model || 'CLI 默认'} · 思考: {drawerAgent.reasoningEffort || '默认'} · Session: {drawerAgent.nativeSessionId ?? '尚未建立'}
                 </div>
                 {drawerAgent.lastError && (
                   <div className="chalk-chip red">{drawerAgent.lastError}</div>
@@ -1070,11 +1073,42 @@ export default function App() {
                   <option value="mock">mock</option>
                 </select>
               </div>
-              <input
-                placeholder="Model（留空则用 CLI 默认）"
-                value={agentForm.model}
-                onChange={(e) => setAgentForm({ ...agentForm, model: e.target.value })}
-              />
+              <div className="row-actions">
+                <input
+                  style={{ flex: 1 }}
+                  list={agentForm.harness === 'codex' ? 'codex-models' : 'droid-models'}
+                  placeholder={agentForm.harness === 'codex' ? 'Model（留空走默认 gpt-6.2-sol）' : 'Model（留空走 CLI 默认）'}
+                  value={agentForm.model}
+                  onChange={(e) => setAgentForm({ ...agentForm, model: e.target.value })}
+                />
+                <select
+                  aria-label="思考强度"
+                  value={agentForm.reasoningEffort}
+                  onChange={(e) => setAgentForm({ ...agentForm, reasoningEffort: e.target.value })}
+                >
+                  <option value="">思考：CLI 默认</option>
+                  <option value="off">思考：off</option>
+                  <option value="minimal">思考：minimal</option>
+                  <option value="low">思考：low</option>
+                  <option value="medium">思考：medium</option>
+                  <option value="high">思考：high</option>
+                  <option value="xhigh">思考：xhigh</option>
+                  <option value="max">思考：max</option>
+                </select>
+              </div>
+              <datalist id="droid-models">
+                <option value="claude-opus-5-5" />
+                <option value="claude-opus-5" />
+                <option value="claude-opus-4-8" />
+                <option value="claude-sonnet-5" />
+                <option value="gpt-6-astra" />
+                <option value="gpt-6-sol" />
+              </datalist>
+              <datalist id="codex-models">
+                <option value="gpt-6.2-sol" />
+                <option value="gpt-6-astra" />
+                <option value="gpt-6.2-astra" />
+              </datalist>
               <input
                 placeholder="权限策略（medium / approve-for-me）"
                 value={agentForm.permissionMode}
