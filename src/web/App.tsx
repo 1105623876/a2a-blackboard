@@ -41,6 +41,42 @@ function humanStatusLabel(status: string): string {
   }
 }
 
+function messageKindLabel(kind: string): string {
+  switch (kind) {
+    case 'review':
+      return '复审';
+    case 'finding':
+      return '结论';
+    case 'objection':
+      return '异议';
+    case 'question':
+      return '提问';
+    case 'handoff':
+      return '交接';
+    case 'note':
+      return '便签';
+    default:
+      return kind;
+  }
+}
+
+function formatCharCount(len: number): string {
+  if (len >= 1000) return `约 ${(len / 1000).toFixed(1)}k 字`;
+  return `${len} 字`;
+}
+
+function isNoteFoldable(m: ProjectSnapshot['messages'][number]): boolean {
+  return Boolean(m.body.trim()) || m.artifactPaths.length > 0 || m.summary.length > 180;
+}
+
+function describeNoteFold(m: ProjectSnapshot['messages'][number]): string {
+  const parts: string[] = [];
+  if (m.body.trim()) parts.push(formatCharCount(m.body.trim().length));
+  else if (m.summary.length > 180) parts.push('长摘要');
+  if (m.artifactPaths.length > 0) parts.push(`${m.artifactPaths.length} 份证据`);
+  return parts.join(' · ') || '全文';
+}
+
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
@@ -55,6 +91,9 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [erasingIds, setErasingIds] = useState<Record<string, boolean>>({});
+  const [expandedNotes, setExpandedNotes] = useState<Record<string, boolean>>({});
+  const [expandedReviews, setExpandedReviews] = useState<Record<string, boolean>>({});
+  const [expandedSuggestions, setExpandedSuggestions] = useState<Record<string, boolean>>({});
 
   // Quick chalk composer ("写上去")
   const [draftBody, setDraftBody] = useState('');
@@ -625,28 +664,93 @@ export default function App() {
                           </div>
                         )}
 
-                        {p.reviewSummary && (
-                          <div className="margin-callout">
-                            <div className="margin-callout-title">
-                              审稿批注（{p.reviewVerdict}）
+                        {p.reviewSummary && (() => {
+                          const longSummary =
+                            p.reviewSummary.length > 140 || p.reviewSummary.split('\n').length >= 3;
+                          const summaryExpanded = Boolean(expandedReviews[p.id]);
+                          const foldSuggestions =
+                            p.suggestions.length > 2 || p.suggestions.join('').length > 240;
+                          const suggestionsExpanded = Boolean(expandedSuggestions[p.id]);
+                          return (
+                            <div className="margin-callout">
+                              <div className="margin-callout-title">
+                                审稿批注（{p.reviewVerdict}）
+                              </div>
+                              <div className={longSummary && !summaryExpanded ? 'clamped-3' : undefined}>
+                                {p.reviewSummary}
+                              </div>
+                              {longSummary && (
+                                <button
+                                  type="button"
+                                  className="fold-trigger"
+                                  aria-expanded={summaryExpanded}
+                                  onClick={() =>
+                                    setExpandedReviews((prev) => ({
+                                      ...prev,
+                                      [p.id]: !prev[p.id],
+                                    }))
+                                  }
+                                >
+                                  <span
+                                    className={`fold-chevron ${summaryExpanded ? 'open' : ''}`}
+                                    aria-hidden="true"
+                                  >
+                                    ▸
+                                  </span>
+                                  <span>{summaryExpanded ? '收起批注' : '展开完整批注'}</span>
+                                </button>
+                              )}
+                              {p.objections.length > 0 && (
+                                <ul>
+                                  {p.objections.map((o, i) => (
+                                    <li key={i}>异议：{o}</li>
+                                  ))}
+                                </ul>
+                              )}
+                              {p.suggestions.length > 0 && !foldSuggestions && (
+                                <ul>
+                                  {p.suggestions.map((s, i) => (
+                                    <li key={i}>建议：{s}</li>
+                                  ))}
+                                </ul>
+                              )}
+                              {p.suggestions.length > 0 && foldSuggestions && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="fold-trigger"
+                                    aria-expanded={suggestionsExpanded}
+                                    onClick={() =>
+                                      setExpandedSuggestions((prev) => ({
+                                        ...prev,
+                                        [p.id]: !prev[p.id],
+                                      }))
+                                    }
+                                  >
+                                    <span
+                                      className={`fold-chevron ${suggestionsExpanded ? 'open' : ''}`}
+                                      aria-hidden="true"
+                                    >
+                                      ▸
+                                    </span>
+                                    <span>
+                                      {suggestionsExpanded
+                                        ? '收起建议'
+                                        : `展开 ${p.suggestions.length} 条建议`}
+                                    </span>
+                                  </button>
+                                  {suggestionsExpanded && (
+                                    <ul className="fold-body">
+                                      {p.suggestions.map((s, i) => (
+                                        <li key={i}>建议：{s}</li>
+                                      ))}
+                                    </ul>
+                                  )}
+                                </>
+                              )}
                             </div>
-                            <div>{p.reviewSummary}</div>
-                            {p.objections.length > 0 && (
-                              <ul>
-                                {p.objections.map((o, i) => (
-                                  <li key={i}>异议：{o}</li>
-                                ))}
-                              </ul>
-                            )}
-                            {p.suggestions.length > 0 && (
-                              <ul>
-                                {p.suggestions.map((s, i) => (
-                                  <li key={i}>建议：{s}</li>
-                                ))}
-                              </ul>
-                            )}
-                          </div>
-                        )}
+                          );
+                        })()}
 
                         <div className="row-actions">
                           {p.status === 'draft' ? (
@@ -719,10 +823,35 @@ export default function App() {
 
             {/* RIGHT MARGIN COLUMN: FINDINGS, EVIDENCE & QUICK NOTES */}
             <aside className="board-margin">
-              <div className="section-head">
-                <h2>板书便签与实验结论</h2>
-                <span className="section-count">{activeNotes.length} 条</span>
-              </div>
+              {(() => {
+                const foldableIds = activeNotes.filter(isNoteFoldable).map((m) => m.id);
+                const allExpanded =
+                  foldableIds.length > 0 && foldableIds.every((id) => Boolean(expandedNotes[id]));
+                return (
+                  <div className="section-head">
+                    <h2>板书便签与实验结论</h2>
+                    <div className="row-actions">
+                      {foldableIds.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn-link"
+                          onClick={() => {
+                            const nextState = !allExpanded;
+                            setExpandedNotes((prev) => {
+                              const copy = { ...prev };
+                              for (const id of foldableIds) copy[id] = nextState;
+                              return copy;
+                            });
+                          }}
+                        >
+                          {allExpanded ? '全部收起' : '全部展开'}
+                        </button>
+                      )}
+                      <span className="section-count">{activeNotes.length} 条</span>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {activeNotes.length === 0 ? (
                 <div className="empty-hint">
@@ -733,6 +862,8 @@ export default function App() {
                   {activeNotes.map((m) => {
                     const isNeg = m.outcome === 'negative' || m.outcome === 'inconclusive';
                     const isErr = m.outcome === 'error';
+                    const foldable = isNoteFoldable(m);
+                    const expanded = Boolean(expandedNotes[m.id]);
                     return (
                       <article
                         key={m.id}
@@ -742,8 +873,10 @@ export default function App() {
                       >
                         <div className="entry-head">
                           <span className="entry-meta">
+                            <span className="kind-label">{messageKindLabel(m.kind)}</span> ·{' '}
                             {displayActor(m.fromAgentId)}
-                            {m.toAgentId ? ` → ${displayActor(m.toAgentId)}` : ''} · {shortTime(m.createdAt)}
+                            {m.toAgentId ? ` → ${displayActor(m.toAgentId)}` : ''} ·{' '}
+                            {shortTime(m.createdAt)}
                           </span>
                           <div className="row-actions">
                             {m.outcome && (
@@ -766,22 +899,68 @@ export default function App() {
                             </button>
                           </div>
                         </div>
-                        <div className="note-summary">{m.summary}</div>
-                        {m.body && <div className="entry-prose">{m.body}</div>}
-                        {m.artifactPaths.length > 0 && (
-                          <div className="row-actions">
-                            {m.artifactPaths.map((p) => (
+                        <div
+                          className={`note-summary ${
+                            !expanded && m.summary.length > 180 ? 'clamped-3' : ''
+                          }`}
+                        >
+                          {m.summary}
+                        </div>
+                        {foldable && (
+                          <div className="fold-bar">
+                            <button
+                              type="button"
+                              className="fold-trigger"
+                              aria-expanded={expanded}
+                              onClick={() =>
+                                setExpandedNotes((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                              }
+                            >
+                              <span
+                                className={`fold-chevron ${expanded ? 'open' : ''}`}
+                                aria-hidden="true"
+                              >
+                                ▸
+                              </span>
+                              <span>
+                                {expanded ? '收起详情' : `展开详情（${describeNoteFold(m)}）`}
+                              </span>
+                            </button>
+                            {expanded && (
                               <button
-                                key={p}
-                                className="artifact-btn"
+                                type="button"
+                                className="btn-link"
                                 onClick={() => {
-                                  void navigator.clipboard?.writeText(p);
-                                  setNotice(`已复制路径: ${p}`);
+                                  void navigator.clipboard?.writeText(
+                                    [m.summary, m.body].filter(Boolean).join('\n\n')
+                                  );
+                                  setNotice('已复制便签全文');
                                 }}
                               >
-                                {p}
+                                复制全文
                               </button>
-                            ))}
+                            )}
+                          </div>
+                        )}
+                        {expanded && (m.body.trim() || m.artifactPaths.length > 0) && (
+                          <div className="fold-body">
+                            {m.body.trim() && <div className="fold-prose">{m.body}</div>}
+                            {m.artifactPaths.length > 0 && (
+                              <div className="artifact-list">
+                                {m.artifactPaths.map((p) => (
+                                  <button
+                                    key={p}
+                                    className="artifact-btn"
+                                    onClick={() => {
+                                      void navigator.clipboard?.writeText(p);
+                                      setNotice(`已复制路径: ${p}`);
+                                    }}
+                                  >
+                                    {p}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         )}
                       </article>
@@ -902,6 +1081,7 @@ export default function App() {
                   <strong>手动唤醒</strong>
                   <textarea
                     rows={3}
+                    aria-label="手动唤醒指令"
                     value={wakePrompt}
                     onChange={(e) => setWakePrompt(e.target.value)}
                   />
@@ -1228,8 +1408,16 @@ function ExecutionGroup({ proposal, snapshot, tasks, jobs, erasingIds, runAction
   const [showAddTask, setShowAddTask] = useState(false);
   const [newTaskTitle, setNewTaskTitle] = useState('');
 
-  // Expand frozen proposal body
+  // Expand frozen proposal body, task summaries/artifacts, and safe archive confirm
   const [expandFrozenBody, setExpandFrozenBody] = useState(false);
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [expandedTaskSummaries, setExpandedTaskSummaries] = useState<Record<string, boolean>>({});
+  const [expandedTaskArtifacts, setExpandedTaskArtifacts] = useState<Record<string, boolean>>({});
+
+  const allGroupTasks = snapshot.tasks.filter((t) => t.proposalId === (proposal?.id ?? null));
+  const totalCount = allGroupTasks.length;
+  const doneCount = allGroupTasks.filter((t) => t.status === 'done').length;
+  const unfinishedCount = tasks.length;
 
   return (
     <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -1285,6 +1473,7 @@ function ExecutionGroup({ proposal, snapshot, tasks, jobs, erasingIds, runAction
             </h3>
             <span className="status-label mint">
               已冻结 · v{proposal.version}
+              {totalCount > 0 ? ` · ${doneCount}/${totalCount} 完成` : ''}
             </span>
           </div>
           {(expandFrozenBody || proposal.body.length <= 240) && (
@@ -1304,16 +1493,25 @@ function ExecutionGroup({ proposal, snapshot, tasks, jobs, erasingIds, runAction
             </div>
           )}
           <div className="row-actions">
-            <button
-              className="btn-primary-mint"
-              onClick={() =>
-                eraseWithFade(proposal.id, () =>
-                  api.completeProposal(proposal.id)
-                )
-              }
-            >
-              完成并擦离黑板
-            </button>
+            {unfinishedCount === 0 ? (
+              <button
+                className="btn-primary-mint"
+                onClick={() =>
+                  eraseWithFade(proposal.id, () =>
+                    api.completeProposal(proposal.id)
+                  )
+                }
+              >
+                验收并归档方案
+              </button>
+            ) : (
+              <button
+                className="btn-link"
+                onClick={() => setConfirmArchive((v) => !v)}
+              >
+                提前归档整个方案
+              </button>
+            )}
             {proposal.body.length > 240 && (
               <button
                 className="btn-link"
@@ -1323,93 +1521,212 @@ function ExecutionGroup({ proposal, snapshot, tasks, jobs, erasingIds, runAction
               </button>
             )}
           </div>
+          {confirmArchive && unfinishedCount > 0 && (
+            <div className="inline-confirm">
+              <span>仍有 {unfinishedCount} 项任务未完成，归档方案将停止后续自动派发。</span>
+              <div className="row-actions">
+                <button
+                  className="btn-danger-link"
+                  onClick={() => {
+                    setConfirmArchive(false);
+                    eraseWithFade(proposal.id, () =>
+                      api.completeProposal(proposal.id)
+                    );
+                  }}
+                >
+                  确认归档方案
+                </button>
+                <button
+                  className="btn-link"
+                  onClick={() => setConfirmArchive(false)}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
         </article>
       )}
 
       {tasks.length > 0 && (
         <div className="entry-list">
-          {tasks.map((t) => (
-            <div
-              key={t.id}
-              className={`task-row ${erasingIds[t.id] ? 'erasing' : ''}`}
-            >
-              <div className="entry-head">
-                <span className="task-title">{t.title}</span>
-                <div className="row-actions">
-                  {t.outcome && (
+          {tasks.map((t) => {
+            const unmetDeps = t.dependsOn
+              .map((depId) => snapshot.tasks.find((d) => d.id === depId))
+              .filter((d): d is NonNullable<typeof d> => Boolean(d && d.status !== 'done'));
+            const longSummary = Boolean(
+              t.summary && (t.summary.length > 160 || t.summary.split('\n').length >= 3)
+            );
+            const summaryExpanded = Boolean(expandedTaskSummaries[t.id]);
+            const foldArtifacts = t.artifactPaths.length > 3;
+            const artifactsExpanded = Boolean(expandedTaskArtifacts[t.id]);
+            return (
+              <div
+                key={t.id}
+                className={`task-row ${erasingIds[t.id] ? 'erasing' : ''}`}
+              >
+                <div className="entry-head">
+                  <span className="task-title">{t.title}</span>
+                  <div className="row-actions">
+                    {t.outcome && (
+                      <span
+                        className={`status-label ${
+                          t.outcome === 'negative' || t.outcome === 'inconclusive'
+                            ? 'lavender'
+                            : t.outcome === 'error'
+                              ? 'coral'
+                              : 'mint'
+                        }`}
+                      >
+                        {t.outcome === 'negative' ? '有效负结果' : t.outcome}
+                      </span>
+                    )}
                     <span
                       className={`status-label ${
-                        t.outcome === 'negative' || t.outcome === 'inconclusive'
-                          ? 'lavender'
-                          : t.outcome === 'error'
-                            ? 'coral'
-                            : 'mint'
+                        t.status === 'running' || t.status === 'watching_job'
+                          ? 'mint'
+                          : t.status === 'awaiting_review'
+                            ? 'amber'
+                            : t.status === 'failed' || t.status === 'blocked'
+                              ? 'coral'
+                              : 'muted'
                       }`}
                     >
-                      {t.outcome === 'negative' ? '有效负结果' : t.outcome}
+                      {humanStatusLabel(t.status)}
                     </span>
-                  )}
-                  <span
-                    className={`status-label ${
-                      t.status === 'running' || t.status === 'watching_job'
-                        ? 'mint'
-                        : t.status === 'awaiting_review'
-                          ? 'amber'
-                          : t.status === 'failed' || t.status === 'blocked'
-                            ? 'coral'
-                            : 'muted'
-                    }`}
-                  >
-                    {humanStatusLabel(t.status)}
-                  </span>
+                  </div>
                 </div>
-              </div>
 
-              {t.summary && <div className="entry-prose">{t.summary}</div>}
-              {t.artifactPaths.length > 0 && (
-                <div className="row-actions">
-                  {t.artifactPaths.map((p) => (
-                    <button
-                      key={p}
-                      className="artifact-btn"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(p);
-                        setNotice(`已复制路径: ${p}`);
-                      }}
+                {t.status === 'pending' && unmetDeps.length > 0 && (
+                  <div className="entry-meta">
+                    前置待完成: {unmetDeps.map((d) => d.title).join('、')}
+                  </div>
+                )}
+
+                {t.summary && (
+                  <>
+                    <div
+                      className={`entry-prose ${
+                        longSummary && !summaryExpanded ? 'clamped-2' : ''
+                      }`}
                     >
-                      {p}
-                    </button>
-                  ))}
-                </div>
-              )}
+                      {t.summary}
+                    </div>
+                    {longSummary && (
+                      <button
+                        type="button"
+                        className="fold-trigger"
+                        aria-expanded={summaryExpanded}
+                        onClick={() =>
+                          setExpandedTaskSummaries((prev) => ({
+                            ...prev,
+                            [t.id]: !prev[t.id],
+                          }))
+                        }
+                      >
+                        <span
+                          className={`fold-chevron ${summaryExpanded ? 'open' : ''}`}
+                          aria-hidden="true"
+                        >
+                          ▸
+                        </span>
+                        <span>{summaryExpanded ? '收起' : '展开摘要'}</span>
+                      </button>
+                    )}
+                  </>
+                )}
 
-              <div className="row-actions">
-                <button
-                  className="btn-link"
-                  style={{ color: 'var(--chalk-mint)' }}
-                  disabled={Boolean(proposal && proposal.status !== 'frozen') ||
-                    t.dependsOn.some(id => !snapshot.tasks.some(d => d.id === id && d.status === 'done'))}
-                  onClick={() => void runAction(() => api.wakeTask(t.id))}
-                >
-                  唤醒执行
-                </button>
-                <button
-                  className="btn-link"
-                  style={{ marginLeft: 'auto' }}
-                  onClick={() =>
-                    eraseWithFade(t.id, () =>
-                      api.updateTask(t.id, {
-                        status: 'done',
-                        summary: t.summary ?? '已完成并擦除',
-                      })
-                    )
-                  }
-                >
-                  完成并擦掉
-                </button>
+                {t.artifactPaths.length > 0 && !foldArtifacts && (
+                  <div className="row-actions">
+                    {t.artifactPaths.map((p) => (
+                      <button
+                        key={p}
+                        className="artifact-btn"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(p);
+                          setNotice(`已复制路径: ${p}`);
+                        }}
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {t.artifactPaths.length > 0 && foldArtifacts && (
+                  <>
+                    <button
+                      type="button"
+                      className="fold-trigger"
+                      aria-expanded={artifactsExpanded}
+                      onClick={() =>
+                        setExpandedTaskArtifacts((prev) => ({
+                          ...prev,
+                          [t.id]: !prev[t.id],
+                        }))
+                      }
+                    >
+                      <span
+                        className={`fold-chevron ${artifactsExpanded ? 'open' : ''}`}
+                        aria-hidden="true"
+                      >
+                        ▸
+                      </span>
+                      <span>
+                        {artifactsExpanded
+                          ? '收起证据'
+                          : `查看 ${t.artifactPaths.length} 份证据路径`}
+                      </span>
+                    </button>
+                    {artifactsExpanded && (
+                      <div className="fold-body">
+                        <div className="artifact-list">
+                          {t.artifactPaths.map((p) => (
+                            <button
+                              key={p}
+                              className="artifact-btn"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(p);
+                                setNotice(`已复制路径: ${p}`);
+                              }}
+                            >
+                              {p}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <div className="row-actions">
+                  <button
+                    className="btn-link"
+                    style={{ color: 'var(--chalk-mint)' }}
+                    disabled={Boolean(proposal && proposal.status !== 'frozen') ||
+                      t.dependsOn.some(id => !snapshot.tasks.some(d => d.id === id && d.status === 'done'))}
+                    onClick={() => void runAction(() => api.wakeTask(t.id))}
+                  >
+                    唤醒执行
+                  </button>
+                  <button
+                    className={t.status === 'awaiting_review' ? 'btn-primary-mint' : 'btn-link'}
+                    style={{ marginLeft: 'auto' }}
+                    onClick={() =>
+                      eraseWithFade(t.id, () =>
+                        api.updateTask(t.id, {
+                          status: 'done',
+                          summary: t.summary ?? '已完成并擦除',
+                        })
+                      )
+                    }
+                  >
+                    {t.status === 'awaiting_review' ? '确认通过并标记完成' : '标记任务完成'}
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
