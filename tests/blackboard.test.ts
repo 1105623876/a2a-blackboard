@@ -9,7 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { BlackboardDB } from '../src/server/db.js';
 import { buildCodexArgs } from '../src/server/drivers/codex.js';
-import { buildDroidArgs } from '../src/server/drivers/droid.js';
+import { buildDroidArgs, hasDroidMcpServer } from '../src/server/drivers/droid.js';
 import { MockDriver } from '../src/server/drivers/mock.js';
 import { startBlackboardApp } from '../src/server/index.js';
 import {
@@ -640,4 +640,75 @@ test('buildDroidArgs and buildCodexArgs inject model, reasoningEffort, and syste
   assert.ok(codexResumeAstra.includes('developer_instructions="Strict research executor"'));
   assert.ok(codexResumeAstra.includes('resume'));
   assert.ok(codexResumeAstra.includes('thr_xyz'));
+
+  const droidWithMcp = buildDroidArgs(
+    {
+      ...baseReq,
+      agent: {
+        id: 'rev',
+        projectId: 'proj_1',
+        name: 'Reviewer',
+        role: 'reviewer',
+        harness: 'droid',
+        model: 'claude-opus-5-5',
+        reasoningEffort: 'high',
+        permissionMode: 'medium',
+        extraArgs: [],
+        systemPrompt: '',
+        nativeSessionId: null,
+        status: 'sleeping',
+        lastError: null,
+        lastRunId: null,
+        updatedAt: '',
+      },
+    },
+    { addBlackboardMcp: true }
+  );
+  const addToolsIdx = droidWithMcp.indexOf('--add-tools');
+  assert.notEqual(addToolsIdx, -1);
+  assert.equal(droidWithMcp[addToolsIdx + 1], 'MCP:blackboard');
+
+  const droidWithCustomSelector = buildDroidArgs(
+    {
+      ...baseReq,
+      agent: {
+        id: 'rev',
+        projectId: 'proj_1',
+        name: 'Reviewer',
+        role: 'reviewer',
+        harness: 'droid',
+        model: 'claude-opus-5-5',
+        reasoningEffort: 'high',
+        permissionMode: 'medium',
+        extraArgs: ['--only-tools', 'Read,Grep'],
+        systemPrompt: '',
+        nativeSessionId: null,
+        status: 'sleeping',
+        lastError: null,
+        lastRunId: null,
+        updatedAt: '',
+      },
+    },
+    { addBlackboardMcp: true }
+  );
+  assert.ok(!droidWithCustomSelector.includes('--add-tools'));
+
+  const factoryDir = makeTempDir('bb-factory-mcp-');
+  try {
+    assert.equal(hasDroidMcpServer('blackboard', factoryDir), false);
+    fs.writeFileSync(
+      path.join(factoryDir, 'mcp.json'),
+      JSON.stringify({ mcpServers: { blackboard: { type: 'stdio', command: 'node' } } }),
+      'utf8'
+    );
+    assert.equal(hasDroidMcpServer('blackboard', factoryDir), true);
+    fs.writeFileSync(
+      path.join(factoryDir, 'mcp.json'),
+      JSON.stringify({ mcpServers: { blackboard: { type: 'stdio', disabled: true } } }),
+      'utf8'
+    );
+    assert.equal(hasDroidMcpServer('blackboard', factoryDir), false);
+  } finally {
+    fs.rmSync(factoryDir, { recursive: true, force: true });
+  }
 });

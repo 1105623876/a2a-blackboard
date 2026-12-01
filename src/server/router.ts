@@ -478,7 +478,7 @@ export class BlackboardEngine {
       return;
     }
 
-    // Stop after reviewer inspects; never auto-dispatch another coding retry.
+    // Reviewer verifies the task; if it passes within frozen bounds, mark done to advance DAG.
     void this.wakeAgent({
       projectId: task.projectId,
       agentId: reviewerId,
@@ -486,7 +486,23 @@ export class BlackboardEngine {
       entityKind: 'task',
       entityId: task.id,
       hopCount: hopCount + 1,
-      instruction: `任务 ${task.id}（${task.title}）已进入 awaiting_review（结果标记: ${task.outcome ?? '未标记'}）。请调用 bb_get_item(kind="task", id="${task.id}") 独立核查产物与日志，通过 bb_post_message(kind="review", ...) 发布复审结论；若涉及需要人类确认的取舍或结论，调用 bb_request_human。复审完成后停止，不要擅自开启新一轮代码修改。`,
+      instruction: `任务 ${task.id}（${task.title}）已进入 awaiting_review（结果标记: ${task.outcome ?? '未标记'}）。请调用 bb_get_item(kind="task", id="${task.id}") 独立核查产物与日志，先通过 bb_post_message(kind="review", ...) 发布复审结论。若核查通过（未偏离冻结方案、无阻塞异议且结果不是 negative/inconclusive），请再调用 bb_update_task(task_id="${task.id}", status="done") 自动放行下游任务；若存在跑偏、缺少权限/外部信息、需修订冻结方案，或出现需人类定夺的负/不确定结果，请勿标 done，改用 bb_request_human（或 bb_request_amendment）暂停等待人类指示。复审完成后停止，不要擅自开启新一轮代码修改。`,
     });
+  }
+
+  handleTaskCompleted(task: Task): void {
+    if (!task.proposalId) return;
+    const proposalTasks = this.db
+      .listTasks(task.projectId)
+      .filter((t) => t.proposalId === task.proposalId);
+    if (proposalTasks.length === 0 || !proposalTasks.every((t) => t.status === 'done')) {
+      return;
+    }
+    const proposal = this.db.getProposal(task.proposalId);
+    this.notifyHuman(
+      task.projectId,
+      '冻结方案全部任务已完成',
+      `方案「${proposal?.title ?? task.proposalId}」的 ${proposalTasks.length} 项任务已全部完成，请前往黑板验收最终结论。`
+    );
   }
 }

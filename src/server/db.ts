@@ -45,6 +45,64 @@ export function nowIso(): string {
   return new Date().toISOString();
 }
 
+function findUniquePrefixMatch(
+  token: string,
+  candidates: Array<{ id: string; title: string }>
+): string | null {
+  const target = token.toLowerCase();
+  const matches = candidates.filter((t) => {
+    const m = t.title.trim().match(/^([A-Za-z]+\d+)\b/);
+    return m ? m[1].toLowerCase() === target : false;
+  });
+  return matches.length === 1 ? matches[0].id : null;
+}
+
+export function resolveTaskDependencyRefs(
+  rawDeps: string[],
+  selfId: string,
+  primaryTasks: Array<{ id: string; title: string }>,
+  fallbackTasks: Array<{ id: string; title: string }> = []
+): string[] {
+  const knownIds = new Set<string>([
+    ...primaryTasks.map((t) => t.id),
+    ...fallbackTasks.map((t) => t.id),
+  ]);
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+
+  for (const raw of rawDeps) {
+    const dep = raw.trim();
+    if (!dep) continue;
+    let id: string | null = knownIds.has(dep) ? dep : null;
+    if (!id) {
+      const normalized = dep.toLowerCase();
+      const primaryMatches = primaryTasks.filter((t) => t.title.trim().toLowerCase() === normalized);
+      if (primaryMatches.length === 1) {
+        id = primaryMatches[0].id;
+      } else if (primaryMatches.length === 0) {
+        const fallbackMatches = fallbackTasks.filter(
+          (t) => t.title.trim().toLowerCase() === normalized
+        );
+        if (fallbackMatches.length === 1) {
+          id = fallbackMatches[0].id;
+        }
+      }
+    }
+    if (!id) {
+      const prefixMatch = dep.match(/^([A-Za-z]+\d+)\b/);
+      if (prefixMatch) {
+        id = findUniquePrefixMatch(prefixMatch[1], primaryTasks);
+      }
+    }
+    const finalId = id ?? dep;
+    if (finalId === selfId || seen.has(finalId)) continue;
+    seen.add(finalId);
+    resolved.push(finalId);
+  }
+
+  return resolved;
+}
+
 function slugify(name: string): string {
   const base = name
     .toLowerCase()
@@ -1218,6 +1276,28 @@ export class BlackboardDB {
         .run(reason, nowIso());
       this.db.prepare("UPDATE agents SET status = 'error', last_error = ?, updated_at = ? WHERE status = 'running'")
         .run(reason, nowIso());
+
+      // Repair any legacy title/prefix-based dependsOn entries into concrete task IDs.
+      const projectRows = this.db.prepare('SELECT id FROM projects').all() as Array<{ id: string }>;
+      const updateDepsStmt = this.db.prepare(
+        'UPDATE tasks SET depends_on_json = ?, updated_at = ? WHERE id = ?'
+      );
+      for (const { id: projectId } of projectRows) {
+        const projectTasks = this.listTasks(projectId);
+        for (const task of projectTasks) {
+          if (task.dependsOn.length === 0) continue;
+          const primary = task.proposalId
+            ? projectTasks.filter((t) => t.proposalId === task.proposalId)
+            : projectTasks;
+          const nextDeps = resolveTaskDependencyRefs(task.dependsOn, task.id, primary, projectTasks);
+          const changed =
+            nextDeps.length !== task.dependsOn.length ||
+            nextDeps.some((dep, idx) => dep !== task.dependsOn[idx]);
+          if (changed) {
+            updateDepsStmt.run(JSON.stringify(nextDeps), nowIso(), task.id);
+          }
+        }
+      }
     });
   }
 

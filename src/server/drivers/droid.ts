@@ -1,9 +1,28 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import readline from 'node:readline';
 import type { DriverTurnRequest, DriverTurnResult, HarnessDriver } from './types.js';
 
-export function buildDroidArgs(req: DriverTurnRequest): string[] {
+export function hasDroidMcpServer(
+  serverName = 'blackboard',
+  factoryDir = path.join(os.homedir(), '.factory')
+): boolean {
+  try {
+    const raw = fs.readFileSync(path.join(factoryDir, 'mcp.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { mcpServers?: Record<string, { disabled?: boolean }> };
+    const entry = parsed?.mcpServers?.[serverName];
+    return Boolean(entry && typeof entry === 'object' && entry.disabled !== true);
+  } catch {
+    return false;
+  }
+}
+
+export function buildDroidArgs(
+  req: DriverTurnRequest,
+  opts?: { addBlackboardMcp?: boolean }
+): string[] {
   const { agent, workspaceDir } = req;
   const args: string[] = ['exec', '--cwd', workspaceDir, '-o', 'stream-json'];
 
@@ -28,6 +47,16 @@ export function buildDroidArgs(req: DriverTurnRequest): string[] {
   if (agent.systemPrompt.trim() && !agent.nativeSessionId) {
     args.push('--append-system-prompt', agent.systemPrompt.trim());
   }
+  const hasToolSelector = agent.extraArgs.some(
+    (arg) =>
+      arg === '--add-tools' ||
+      arg === '--only-tools' ||
+      arg.startsWith('--add-tools=') ||
+      arg.startsWith('--only-tools=')
+  );
+  if (opts?.addBlackboardMcp && !hasToolSelector) {
+    args.push('--add-tools', 'MCP:blackboard');
+  }
   if (agent.extraArgs.length > 0) {
     args.push(...agent.extraArgs);
   }
@@ -47,7 +76,7 @@ export class DroidDriver implements HarnessDriver {
 
   async runTurn(req: DriverTurnRequest): Promise<DriverTurnResult> {
     const { agent, workspaceDir } = req;
-    const args = buildDroidArgs(req);
+    const args = buildDroidArgs(req, { addBlackboardMcp: hasDroidMcpServer('blackboard') });
 
     const logStream = fs.createWriteStream(req.logPath, { flags: 'a' });
     logStream.write(

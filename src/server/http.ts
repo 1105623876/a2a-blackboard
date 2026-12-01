@@ -471,6 +471,9 @@ export async function startBlackboardHttpServer(opts: {
                 : undefined,
             });
             getEngine().dispatchTasks(transition.unlockedTasks, 'task.dependencies_met', 0);
+            if (transition.justCompleted && transition.unlockedTasks.length === 0) {
+              getEngine().handleTaskCompleted(transition.task);
+            }
             return transition;
           });
           getEngine().invalidate(result.task.projectId);

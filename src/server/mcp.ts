@@ -53,7 +53,10 @@ const TOOL_SCHEMAS = {
           description: z.string().optional(),
           acceptance_criteria: z.string().optional(),
           assignee_agent_id: z.string().optional(),
-          depends_on: z.array(z.string()).optional(),
+          depends_on: z
+            .array(z.string())
+            .optional()
+            .describe('Optional task IDs or batch task titles/prefixes (e.g., T1) that this task depends on'),
         })
       )
       .optional()
@@ -306,7 +309,7 @@ export function executeBlackboardTool(
         const args = z.object(TOOL_SCHEMAS.bb_update_task).parse(rawArgs);
         const agentId = resolveAgentId(args.agent_id, ctx);
         return db.transaction(() => {
-          const { task, unlockedTasks } = updateTaskState(db, {
+          const { task, unlockedTasks, justCompleted } = updateTaskState(db, {
             taskId: args.task_id,
             actor: agentId,
             status: args.status,
@@ -315,10 +318,13 @@ export function executeBlackboardTool(
             artifactPaths: args.artifact_paths,
           });
           const parentHops = engine.activeHopCount(ctx.agentId ?? agentId);
-          engine.dispatchTasks(unlockedTasks, 'task.dependencies_met', parentHops);
+          engine.dispatchTasks(unlockedTasks, 'task.dependencies_met', 0);
           if (task.status === 'awaiting_review') {
             engine.handleTaskAwaitingReview(task, parentHops);
           } else {
+            if (justCompleted && unlockedTasks.length === 0) {
+              engine.handleTaskCompleted(task);
+            }
             engine.invalidate(task.projectId);
           }
           return { data: { task, unlockedTasks } };

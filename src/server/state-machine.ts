@@ -1,5 +1,5 @@
 import type { BlackboardDB } from './db.js';
-import { newId, nowIso } from './db.js';
+import { newId, nowIso, resolveTaskDependencyRefs } from './db.js';
 import type {
   Amendment,
   Proposal,
@@ -215,16 +215,30 @@ export function submitProposalReview(
   if (input.proposedTasks && input.proposedTasks.length > 0) {
     const defaultExec =
       proposal.executorAgentId ?? db.findAgentByRole(proposal.projectId, 'executor')?.id ?? null;
-    for (const pt of input.proposedTasks) {
+    const existingTasks = db.listTasks(proposal.projectId);
+    const prepared = input.proposedTasks.map((pt) => ({
+      id: newId('task'),
+      input: pt,
+    }));
+    const batchRefs = prepared.map((item) => ({ id: item.id, title: item.input.title }));
+    for (const item of prepared) {
+      const pt = item.input;
+      const resolvedDeps = resolveTaskDependencyRefs(
+        pt.dependsOn ?? [],
+        item.id,
+        batchRefs,
+        existingTasks
+      );
       createdTasks.push(
         db.insertTask({
+          id: item.id,
           projectId: proposal.projectId,
           proposalId: proposal.id,
           title: pt.title,
           description: pt.description ?? '',
           acceptanceCriteria: pt.acceptanceCriteria ?? '',
           assigneeAgentId: pt.assigneeAgentId ?? defaultExec,
-          dependsOn: pt.dependsOn ?? [],
+          dependsOn: resolvedDeps,
           status: 'pending',
           createdBy: input.reviewerAgentId,
         })
@@ -610,7 +624,7 @@ export function updateTaskState(
     summary?: string;
     artifactPaths?: string[];
   }
-): { task: Task; unlockedTasks: Task[] } {
+): { task: Task; unlockedTasks: Task[]; justCompleted: boolean } {
   const existing = db.getTask(input.taskId);
   if (!existing) {
     throw new BlackboardError('NOT_FOUND', `Task not found: ${input.taskId}`);
@@ -653,7 +667,8 @@ export function updateTaskState(
   }
 
   let unlockedTasks: Task[] = [];
-  if (effectiveStatus === 'done' && existing.status !== 'done') {
+  const justCompleted = effectiveStatus === 'done' && existing.status !== 'done';
+  if (justCompleted) {
     unlockedTasks = unlockDependentTasks(db, existing.projectId, undefined, existing.id);
   }
 
@@ -681,5 +696,5 @@ export function updateTaskState(
     });
   }
 
-  return { task: updated, unlockedTasks };
+  return { task: updated, unlockedTasks, justCompleted };
 }

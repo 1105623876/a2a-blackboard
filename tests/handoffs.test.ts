@@ -221,3 +221,118 @@ test('Watcher preserves the registering turn’s hop count across a delayed hand
   assert.equal(mock.calls.length, 1);
   assert.equal(db.listHumanRequests(project.id)[0].taskId, task.id);
 });
+
+test('bb_submit_review resolves title/prefix depends_on refs and unlocks T1 -> T2 -> T3 sequentially', async t => {
+  const { project, db, mock, reviewer, executor, tool, post, propose } = await board(t);
+  const propId = await propose('Three-step workflow');
+  const reviewRes = tool(reviewer.id, 'bb_submit_review', {
+    proposal_id: propId,
+    summary: 'Three sequential tasks',
+    verdict: 'approve_with_notes',
+    proposed_tasks: [
+      { title: 'T1 Prepare comparison set' },
+      { title: 'T2 Summarize metrics', depends_on: ['T1 Prepare comparison set'] },
+      { title: 'T3 Publish findings', depends_on: ['T2'] },
+    ],
+  });
+  assert.equal(Boolean(reviewRes.isError), false);
+
+  const tasks = db.listTasks(project.id);
+  const t1 = tasks.find(task => task.title.startsWith('T1'))!;
+  const t2 = tasks.find(task => task.title.startsWith('T2'))!;
+  const t3 = tasks.find(task => task.title.startsWith('T3'))!;
+  assert.deepEqual(t1.dependsOn, []);
+  assert.deepEqual(t2.dependsOn, [t1.id]);
+  assert.deepEqual(t3.dependsOn, [t2.id]);
+
+  await post('/api/proposals/' + propId + '/freeze', { wakeExecutor: true });
+  await waitUntil(() => mock.calls.length === 1);
+  assert(mock.calls[0].prompt.includes(t1.id));
+  assert.equal(db.getTask(t2.id)?.status, 'pending');
+  assert.equal(db.getTask(t3.id)?.status, 'pending');
+
+  assert(!tool(executor.id, 'bb_update_task', { task_id: t1.id, status: 'done' }).isError);
+  await waitUntil(() => mock.calls.length === 2);
+  assert(mock.calls[1].prompt.includes(t2.id));
+  assert.equal(db.getTask(t3.id)?.status, 'pending');
+
+  assert(!tool(executor.id, 'bb_update_task', { task_id: t2.id, status: 'done' }).isError);
+  await waitUntil(() => mock.calls.length === 3);
+  assert(mock.calls[2].prompt.includes(t3.id));
+});
+
+test('recoverInterruptedRuns repairs legacy title-based dependsOn references into task IDs', async t => {
+  const { project, db, propose } = await board(t);
+  const propId = await propose('Repair legacy task deps');
+  const t1 = db.insertTask({ projectId: project.id, proposalId: propId, title: 'T1 First step', createdBy: 'reviewer' });
+  const t2 = db.insertTask({
+    projectId: project.id,
+    proposalId: propId,
+    title: 'T2 Second step',
+    dependsOn: ['T1 First step'],
+    createdBy: 'reviewer',
+  });
+  const t3 = db.insertTask({
+    projectId: project.id,
+    proposalId: propId,
+    title: 'T3 Third step',
+    dependsOn: ['T2'],
+    createdBy: 'reviewer',
+  });
+
+  db.recoverInterruptedRuns();
+
+  assert.deepEqual(db.getTask(t2.id)?.dependsOn, [t1.id]);
+  assert.deepEqual(db.getTask(t3.id)?.dependsOn, [t2.id]);
+});
+
+test('frozen 3-task DAG completes T1 -> T2 -> T3 autonomously under maxAutoHops=2', async t => {
+  const { project, db, mock, reviewer, executor, tool, post, propose } = await board(t);
+  assert.equal(project.maxAutoHops, 2);
+  const propId = await propose('Autonomous 3-step pipeline');
+  const reviewRes = tool(reviewer.id, 'bb_submit_review', {
+    proposal_id: propId,
+    summary: 'Three sequential tasks ready after freeze',
+    verdict: 'approve_with_notes',
+    proposed_tasks: [
+      { title: 'T1 Gather evidence' },
+      { title: 'T2 Compare metrics', depends_on: ['T1'] },
+      { title: 'T3 Post conclusions', depends_on: ['T2'] },
+    ],
+  });
+  assert.equal(Boolean(reviewRes.isError), false);
+
+  mock.setHandler(async req => {
+    const taskId = req.prompt.match(/task_[a-f0-9]+/)![0];
+    if (req.triggerEvent === 'proposal.frozen' || req.triggerEvent === 'task.dependencies_met') {
+      const updated = tool(executor.id, 'bb_update_task', {
+        task_id: taskId,
+        status: 'awaiting_review',
+        outcome: 'positive',
+        summary: 'Executed ' + taskId,
+      });
+      assert.equal(Boolean(updated.isError), false);
+    } else if (req.triggerEvent === 'task.awaiting_review') {
+      assert(req.prompt.includes('status="done"'));
+      tool(reviewer.id, 'bb_post_message', {
+        kind: 'review',
+        task_id: taskId,
+        summary: 'Verified ' + taskId,
+      });
+      const done = tool(reviewer.id, 'bb_update_task', { task_id: taskId, status: 'done' });
+      assert.equal(Boolean(done.isError), false);
+    }
+    return { success: true, nativeSessionId: req.agent.id, outputSummary: 'ok', exitCode: 0 };
+  });
+
+  await post('/api/proposals/' + propId + '/freeze', { wakeExecutor: true });
+  await waitUntil(() =>
+    db.listTasks(project.id).every(task => task.status === 'done') &&
+    db.getAgent(executor.id)?.status === 'sleeping' &&
+    db.getAgent(reviewer.id)?.status === 'sleeping'
+  );
+
+  assert.equal(db.listHumanRequests(project.id).length, 0);
+  assert.equal(mock.calls.length, 6);
+  assert.deepEqual(mock.calls.map(c => db.getRun(c.runId)?.hopCount), [1, 2, 1, 2, 1, 2]);
+});
