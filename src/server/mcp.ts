@@ -254,7 +254,7 @@ export function executeBlackboardTool(
       case 'bb_submit_review': {
         const args = z.object(TOOL_SCHEMAS.bb_submit_review).parse(rawArgs);
         const agentId = resolveAgentId(args.agent_id, ctx);
-        const { proposal, createdTasks } = submitProposalReview(db, {
+        const { proposal, createdTasks } = db.transaction(() => submitProposalReview(db, {
           proposalId: args.proposal_id,
           reviewerAgentId: agentId,
           verdict: args.verdict,
@@ -268,7 +268,7 @@ export function executeBlackboardTool(
             assigneeAgentId: t.assignee_agent_id,
             dependsOn: t.depends_on,
           })),
-        });
+        }));
         engine.handleReviewSubmitted(proposal);
         return { data: { proposal, createdTasks } };
       }
@@ -322,7 +322,7 @@ export function executeBlackboardTool(
           if (task.status === 'awaiting_review') {
             engine.handleTaskAwaitingReview(task, parentHops);
           } else {
-            if (justCompleted && unlockedTasks.length === 0) {
+            if (justCompleted) {
               engine.handleTaskCompleted(task);
             }
             engine.invalidate(task.projectId);

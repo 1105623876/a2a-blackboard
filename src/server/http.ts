@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { BlackboardDB } from './db.js';
+import { newId, resolveTaskDependencyRefs } from './db.js';
 import type { BlackboardEngine, BroadcastMessage } from './router.js';
 import { createBlackboardMcpServer, executeBlackboardTool } from './mcp.js';
 import {
@@ -19,6 +20,7 @@ import {
   resolveAmendment,
   returnProposalToDraft,
   updateTaskState,
+  validateTaskDependencies,
 } from './state-machine.js';
 import type { HarnessType, ProjectStage, TaskOutcome, TaskStatus } from '../shared/types.js';
 
@@ -372,6 +374,7 @@ export async function startBlackboardHttpServer(opts: {
             const frozen = freezeProposal(db, {
               proposalId: propId,
               humanActor: 'human',
+              wakeExecutor: body.wakeExecutor !== false,
               executorAgentId:
                 typeof body.executorAgentId === 'string' ? body.executorAgentId : undefined,
               autoCreateDefaultTask: body.autoCreateDefaultTask !== false,
@@ -434,11 +437,16 @@ export async function startBlackboardHttpServer(opts: {
         if (proposalId && db.getProposal(proposalId)?.projectId !== projectId) {
           throw new BlackboardError('VALIDATION_ERROR', '任务必须与所属方案位于同一项目。');
         }
-        const dependsOn = Array.isArray(body.dependsOn) ? body.dependsOn.map(String) : [];
+        const id = newId('task');
+        const projectTasks = db.listTasks(projectId);
+        const localTasks = projectTasks.filter(t => t.proposalId === proposalId);
+        const dependsOn = resolveTaskDependencyRefs(Array.isArray(body.dependsOn) ? body.dependsOn.map(String) : [],
+          [...localTasks, { id, title }], projectTasks);
+        validateTaskDependencies([{ id, title, dependsOn }], projectTasks);
         const status = (body.status as TaskStatus) ?? 'ready';
         const inputsReady = taskInputsReady(db, { projectId, proposalId, dependsOn });
         const task = db.insertTask({
-          projectId, proposalId,
+          id, projectId, proposalId,
           title,
           description: typeof body.description === 'string' ? body.description : '',
           acceptanceCriteria:
@@ -463,6 +471,7 @@ export async function startBlackboardHttpServer(opts: {
             const transition = updateTaskState(db, {
               taskId,
               actor: 'human',
+              humanDecision: true,
               status: (body.status as TaskStatus) ?? 'done',
               outcome: (body.outcome as TaskOutcome) ?? undefined,
               summary: typeof body.summary === 'string' ? body.summary : undefined,
@@ -471,7 +480,7 @@ export async function startBlackboardHttpServer(opts: {
                 : undefined,
             });
             getEngine().dispatchTasks(transition.unlockedTasks, 'task.dependencies_met', 0);
-            if (transition.justCompleted && transition.unlockedTasks.length === 0) {
+            if (transition.justCompleted) {
               getEngine().handleTaskCompleted(transition.task);
             }
             return transition;

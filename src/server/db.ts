@@ -45,21 +45,8 @@ export function nowIso(): string {
   return new Date().toISOString();
 }
 
-function findUniquePrefixMatch(
-  token: string,
-  candidates: Array<{ id: string; title: string }>
-): string | null {
-  const target = token.toLowerCase();
-  const matches = candidates.filter((t) => {
-    const m = t.title.trim().match(/^([A-Za-z]+\d+)\b/);
-    return m ? m[1].toLowerCase() === target : false;
-  });
-  return matches.length === 1 ? matches[0].id : null;
-}
-
 export function resolveTaskDependencyRefs(
   rawDeps: string[],
-  selfId: string,
   primaryTasks: Array<{ id: string; title: string }>,
   fallbackTasks: Array<{ id: string; title: string }> = []
 ): string[] {
@@ -76,26 +63,18 @@ export function resolveTaskDependencyRefs(
     let id: string | null = knownIds.has(dep) ? dep : null;
     if (!id) {
       const normalized = dep.toLowerCase();
-      const primaryMatches = primaryTasks.filter((t) => t.title.trim().toLowerCase() === normalized);
-      if (primaryMatches.length === 1) {
-        id = primaryMatches[0].id;
-      } else if (primaryMatches.length === 0) {
-        const fallbackMatches = fallbackTasks.filter(
-          (t) => t.title.trim().toLowerCase() === normalized
-        );
-        if (fallbackMatches.length === 1) {
-          id = fallbackMatches[0].id;
+      const exactTitle = (t: { title: string }) => t.title.trim().toLowerCase() === normalized;
+      let matches = primaryTasks.filter(exactTitle);
+      if (matches.length === 0) {
+        if (/^[a-z]+\d+$/.test(normalized)) {
+          matches = primaryTasks.filter(t => t.title.trim().toLowerCase().match(/^([a-z]+\d+)\b/)?.[1] === normalized);
         }
       }
-    }
-    if (!id) {
-      const prefixMatch = dep.match(/^([A-Za-z]+\d+)\b/);
-      if (prefixMatch) {
-        id = findUniquePrefixMatch(prefixMatch[1], primaryTasks);
-      }
+      if (matches.length === 0) matches = fallbackTasks.filter(exactTitle);
+      if (matches.length === 1) id = matches[0].id;
     }
     const finalId = id ?? dep;
-    if (finalId === selfId || seen.has(finalId)) continue;
+    if (seen.has(finalId)) continue;
     seen.add(finalId);
     resolved.push(finalId);
   }
@@ -1256,9 +1235,10 @@ export class BlackboardDB {
     return this.db.prepare('DELETE FROM pending_wakes WHERE id = ?').run(id).changes === 1;
   }
 
-  recoverInterruptedRuns(): void {
+  recoverInterruptedRuns(): Set<string> {
     const reason = '黑板服务中断，无法确认上一轮的执行结果。请核对产物和日志。';
-    this.transaction(() => {
+    return this.transaction(() => {
+      const repaired = new Set<string>();
       // Older boards left unfinished work linked to superseded versions.
       const revisions = this.db.prepare(`SELECT old.id AS previous, next.id AS approved FROM proposals old
         JOIN proposals next ON next.parent_proposal_id = old.id AND next.version = old.version + 1
@@ -1289,16 +1269,36 @@ export class BlackboardDB {
           const primary = task.proposalId
             ? projectTasks.filter((t) => t.proposalId === task.proposalId)
             : projectTasks;
-          const nextDeps = resolveTaskDependencyRefs(task.dependsOn, task.id, primary, projectTasks);
+          const nextDeps = resolveTaskDependencyRefs(task.dependsOn, primary, projectTasks);
           const changed =
             nextDeps.length !== task.dependsOn.length ||
             nextDeps.some((dep, idx) => dep !== task.dependsOn[idx]);
           if (changed) {
             updateDepsStmt.run(JSON.stringify(nextDeps), nowIso(), task.id);
+            repaired.add(task.id);
           }
         }
       }
+      return repaired;
     });
+  }
+
+  // Replay only a handoff that would have fired when the dependency or proposal changed.
+  // Old freeze events without a recorded dispatch choice can restore readiness only.
+  dependencyRecoveryAction(task: Task, repaired: boolean): 'dispatch' | 'ready' | 'skip' {
+    const event = this.db.prepare(`SELECT type, json_extract(payload_json, '$.wakeExecutor') AS wake
+      FROM events AS e WHERE project_id = ? AND created_at >= ? AND (
+        (entity_kind = 'proposal' AND entity_id = ? AND type IN ('proposal.frozen', 'amendment.approved')) OR
+        (entity_kind = 'task' AND entity_id = ? AND type = 'task.pending') OR
+        (entity_kind = 'task' AND type = 'task.done' AND entity_id IN (SELECT value FROM json_each(?))
+          AND (SELECT previous.type FROM events AS previous
+            WHERE previous.entity_kind = 'task' AND previous.entity_id = e.entity_id
+            AND previous.type LIKE 'task.%' AND previous.rowid < e.rowid
+            ORDER BY previous.rowid DESC LIMIT 1) IS NOT 'task.done')
+      ) ORDER BY e.rowid DESC LIMIT 1`).get(task.projectId, task.createdAt, task.proposalId, task.id, JSON.stringify(task.dependsOn));
+    if (!event) return repaired ? 'ready' : 'skip';
+    if (event.type === 'task.pending') return 'skip';
+    return event.type === 'task.done' || event.wake === 1 ? 'dispatch' : 'ready';
   }
 
   // ---- Runs ----

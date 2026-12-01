@@ -35,6 +35,35 @@ export interface ProposedTaskInput {
   dependsOn?: string[];
 }
 
+type DependencyTask = Pick<Task, 'id' | 'title' | 'dependsOn'>;
+
+export function outcomeNeedsHumanDecision(outcome: TaskOutcome | null): boolean {
+  return outcome === 'negative' || outcome === 'inconclusive';
+}
+
+export function validateTaskDependencies(roots: DependencyTask[], projectTasks: DependencyTask[]): void {
+  const byId = new Map([...projectTasks, ...roots].map(task => [task.id, task]));
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  function visit(task: DependencyTask) {
+    if (visited.has(task.id)) return;
+    visiting.add(task.id);
+    for (const id of task.dependsOn) {
+      const parent = byId.get(id);
+      if (!parent) {
+        throw new BlackboardError('VALIDATION_ERROR', `任务「${task.title}」的依赖「${id}」不存在或有重名，请提供正确的任务 ID。`);
+      }
+      if (visiting.has(id)) {
+        throw new BlackboardError('VALIDATION_ERROR', `循环依赖：任务「${task.title}」依赖「${parent.title}」。`);
+      }
+      visit(parent);
+    }
+    visiting.delete(task.id);
+    visited.add(task.id);
+  }
+  roots.forEach(visit);
+}
+
 export function createOrUpdateDraftProposal(
   db: BlackboardDB,
   input: {
@@ -202,6 +231,13 @@ export function submitProposalReview(
     );
   }
 
+  const existingTasks = db.listTasks(proposal.projectId);
+  const prepared = (input.proposedTasks ?? []).map(pt => ({ ...pt, id: newId('task') }));
+  const batch = prepared.map(pt => ({
+    ...pt, dependsOn: resolveTaskDependencyRefs(pt.dependsOn ?? [], prepared, existingTasks),
+  }));
+  validateTaskDependencies(batch, existingTasks);
+
   const updated = db.updateProposalRaw(proposal.id, {
     status: 'pending_approval',
     reviewerAgentId: input.reviewerAgentId,
@@ -211,40 +247,11 @@ export function submitProposalReview(
     suggestions: input.suggestions ?? [],
   })!;
 
-  const createdTasks: Task[] = [];
-  if (input.proposedTasks && input.proposedTasks.length > 0) {
-    const defaultExec =
-      proposal.executorAgentId ?? db.findAgentByRole(proposal.projectId, 'executor')?.id ?? null;
-    const existingTasks = db.listTasks(proposal.projectId);
-    const prepared = input.proposedTasks.map((pt) => ({
-      id: newId('task'),
-      input: pt,
-    }));
-    const batchRefs = prepared.map((item) => ({ id: item.id, title: item.input.title }));
-    for (const item of prepared) {
-      const pt = item.input;
-      const resolvedDeps = resolveTaskDependencyRefs(
-        pt.dependsOn ?? [],
-        item.id,
-        batchRefs,
-        existingTasks
-      );
-      createdTasks.push(
-        db.insertTask({
-          id: item.id,
-          projectId: proposal.projectId,
-          proposalId: proposal.id,
-          title: pt.title,
-          description: pt.description ?? '',
-          acceptanceCriteria: pt.acceptanceCriteria ?? '',
-          assigneeAgentId: pt.assigneeAgentId ?? defaultExec,
-          dependsOn: resolvedDeps,
-          status: 'pending',
-          createdBy: input.reviewerAgentId,
-        })
-      );
-    }
-  }
+  const defaultExec = proposal.executorAgentId ?? db.findAgentByRole(proposal.projectId, 'executor')?.id;
+  const createdTasks = batch.map(pt => db.insertTask({
+    ...pt, projectId: proposal.projectId, proposalId: proposal.id,
+    assigneeAgentId: pt.assigneeAgentId ?? defaultExec, status: 'pending', createdBy: input.reviewerAgentId,
+  }));
 
   db.insertMessage({
     projectId: proposal.projectId,
@@ -280,6 +287,7 @@ export function freezeProposal(
     humanActor?: string;
     executorAgentId?: string | null;
     autoCreateDefaultTask?: boolean;
+    wakeExecutor?: boolean;
   }
 ): { proposal: Proposal; unlockedTasks: Task[] } {
   const proposal = db.getProposal(input.proposalId);
@@ -299,6 +307,9 @@ export function freezeProposal(
     db.findAgentByRole(proposal.projectId, 'executor')?.id ??
     null;
 
+  const projectTasks = db.listTasks(proposal.projectId);
+  const tasks = projectTasks.filter(t => t.proposalId === proposal.id);
+  validateTaskDependencies(tasks, projectTasks);
   const frozen = db.updateProposalRaw(proposal.id, {
     status: 'frozen',
     executorAgentId: executorId,
@@ -306,9 +317,8 @@ export function freezeProposal(
     frozenBy: input.humanActor ?? 'human',
   })!;
 
-  let tasks = db.listTasks(proposal.projectId).filter((t) => t.proposalId === proposal.id);
   if (tasks.length === 0 && input.autoCreateDefaultTask !== false) {
-    const created = db.insertTask({
+    db.insertTask({
       projectId: proposal.projectId,
       proposalId: proposal.id,
       title: `Execute: ${proposal.title}`,
@@ -319,7 +329,6 @@ export function freezeProposal(
       status: 'pending',
       createdBy: input.humanActor ?? 'human',
     });
-    tasks = [created];
   }
 
   const unlockedTasks = unlockDependentTasks(db, proposal.projectId, proposal.id);
@@ -339,7 +348,7 @@ export function freezeProposal(
     actor: input.humanActor ?? 'human',
     entityKind: 'proposal',
     entityId: frozen.id,
-    payload: { unlockedTaskIds: unlockedTasks.map((t) => t.id), executorAgentId: executorId },
+    payload: { unlockedTaskIds: unlockedTasks.map((t) => t.id), executorAgentId: executorId, wakeExecutor: input.wakeExecutor === true },
   });
 
   return { proposal: frozen, unlockedTasks };
@@ -576,11 +585,14 @@ export function resolveAmendment(
 }
 
 // A standalone task has no proposal approval gate.
+export function taskProposalActive(db: BlackboardDB, task: Pick<Task, 'projectId' | 'proposalId'>): boolean {
+  if (!task.proposalId) return true;
+  const proposal = db.getProposal(task.proposalId);
+  return proposal?.status === 'frozen' && proposal.projectId === task.projectId;
+}
+
 export function taskInputsReady(db: BlackboardDB, task: Pick<Task, 'projectId' | 'proposalId' | 'dependsOn'>): boolean {
-  if (task.proposalId) {
-    const proposal = db.getProposal(task.proposalId);
-    if (proposal?.status !== 'frozen' || proposal.projectId !== task.projectId) return false;
-  }
+  if (!taskProposalActive(db, task)) return false;
   return task.dependsOn.every((id) => {
     const dependency = db.getTask(id);
     return dependency?.projectId === task.projectId && dependency.status === 'done';
@@ -619,6 +631,7 @@ export function updateTaskState(
   input: {
     taskId: string;
     actor: string;
+    humanDecision?: boolean;
     status: TaskStatus;
     outcome?: TaskOutcome | null;
     summary?: string;
@@ -630,11 +643,18 @@ export function updateTaskState(
     throw new BlackboardError('NOT_FOUND', `Task not found: ${input.taskId}`);
   }
 
+  const outcome = input.outcome === undefined ? existing.outcome : input.outcome;
+  const needsDecision = outcomeNeedsHumanDecision(outcome);
+  const wasHeld = outcomeNeedsHumanDecision(existing.outcome);
+  if (!input.humanDecision && ((wasHeld && !needsDecision) || (needsDecision && input.status === 'done'))) {
+    throw new BlackboardError('INVALID_TRANSITION', '负结果或不确定结果须由人类裁决。请使用 bb_request_human。');
+  }
+  if (!input.humanDecision && input.status === 'done' && !taskProposalActive(db, existing)) {
+    throw new BlackboardError('INVALID_TRANSITION', '所属方案未处于冻结执行状态，无法自动完成任务。');
+  }
   let effectiveStatus = input.status;
-  // Research integrity guard: negative or inconclusive outcomes are valid findings
-  // and must go to awaiting_review (or done if human explicitly marks done), never auto-requeued.
   if (
-    (input.outcome === 'negative' || input.outcome === 'inconclusive') &&
+    needsDecision &&
     (effectiveStatus === 'ready' || effectiveStatus === 'pending' || effectiveStatus === 'running')
   ) {
     effectiveStatus = 'awaiting_review';
@@ -648,7 +668,7 @@ export function updateTaskState(
 
   const updated = db.updateTaskRaw(existing.id, {
     status: effectiveStatus,
-    outcome: input.outcome !== undefined ? input.outcome : existing.outcome,
+    outcome,
     summary: input.summary !== undefined ? input.summary : existing.summary,
     artifactPaths: mergedArtifacts,
   })!;
@@ -673,7 +693,7 @@ export function updateTaskState(
   }
 
   if (effectiveStatus === 'awaiting_review') {
-    db.updateProject(existing.projectId, { stage: 'reviewing' });
+    if (taskProposalActive(db, existing)) db.updateProject(existing.projectId, { stage: 'reviewing' });
     db.recordEvent({
       projectId: existing.projectId,
       type: 'task.awaiting_review',

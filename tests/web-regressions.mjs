@@ -7,12 +7,14 @@ import { test } from 'node:test';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 import { startBlackboardApp } from '../dist/server/index.js';
 import { MockDriver } from '../dist/server/drivers/mock.js';
+import { executeBlackboardTool } from '../dist/server/mcp.js';
 
 process.env.BLACKBOARD_DISABLE_NOTIFY = '1';
 
 test('offline board keeps project writes, proposal tasks and the agent toolbar correctly scoped', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'bb-web-'));
-  const app = await startBlackboardApp({ homeDir: dir, defaultWorkspaceDir: dir, port: 0, drivers: [new MockDriver()] });
+  const mock = new MockDriver();
+  const app = await startBlackboardApp({ homeDir: dir, defaultWorkspaceDir: dir, port: 0, drivers: [mock], watcherTickMs: 60000 });
   t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
   const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
   try {
@@ -88,6 +90,23 @@ test('offline board keeps project writes, proposal tasks and the agent toolbar c
     await page.getByRole('heading', { name: 'Primary submission', exact: true }).waitFor();
     assert(db.listProposals(primary.id).some(p => p.title === 'Primary submission'));
     assert(!db.listProposals(secondary.id).some(p => p.title === 'Primary submission'));
+
+    const running = db.listTasks(primary.id).find(task => task.proposalId === plans[0].id);
+    const result = executeBlackboardTool(db, app.engine, 'bb_register_job', {
+      task_id: running.id, log_path: path.join(dir, 'job.log'), done_marker: path.join(dir, 'blackboard.db'),
+    }, { projectId: primary.id, agentId: running.assigneeAgentId });
+    assert(!result.isError);
+    await group.getByRole('button', { name: '提前归档整个方案' }).click();
+    await group.getByText(/归档方案将停止后续自动派发/).waitFor();
+    const archived = page.waitForResponse(r => r.url().endsWith('/' + plans[0].id + '/complete'));
+    await group.getByRole('button', { name: '确认归档方案' }).click();
+    assert((await archived).ok());
+    assert.equal(db.getProposal(plans[0].id).status, 'completed');
+    const stage = db.getProject(primary.id).stage;
+    assert.equal(app.watcher.inspectJob(db.listJobs(primary.id)[0]).status, 'completed');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(db.getProject(primary.id).stage, stage);
+    assert.equal(mock.calls.length, 0);
   } finally {
     await browser.close();
   }

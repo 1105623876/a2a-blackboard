@@ -7,7 +7,7 @@ import { newId, nowIso } from './db.js';
 import { syncProjectMirror } from './mirror.js';
 import type { DriverTurnRequest, HarnessDriver } from './drivers/types.js';
 import type { AgentConfig, HarnessType, Job, Project, Proposal, Task } from '../shared/types.js';
-import { taskInputsReady, updateTaskState } from './state-machine.js';
+import { outcomeNeedsHumanDecision, taskInputsReady, taskProposalActive, updateTaskState } from './state-machine.js';
 
 export interface BroadcastMessage {
   type: 'snapshot_invalidated' | 'run_log' | 'notification';
@@ -104,10 +104,25 @@ export class BlackboardEngine {
   }
 
   recover(): void {
-    this.db.recoverInterruptedRuns();
-    for (const { id, request } of this.db.listQueuedWakes()) {
-      void this.scheduleWake(id, request);
-    }
+    this.db.transaction(() => {
+      const repaired = this.db.recoverInterruptedRuns();
+      const queued = this.db.listQueuedWakes();
+      const queuedTasks = new Set(queued.filter(({ request }) =>
+        request.entityKind === 'task' && request.triggerEvent !== 'task.awaiting_review'
+      ).map(({ request }) => request.entityId));
+      for (const { id, request } of queued) void this.scheduleWake(id, request);
+      for (const project of this.db.listProjects()) {
+        for (const task of this.db.listTasks(project.id)) {
+          if (task.status !== 'pending' || !task.dependsOn.length || !taskInputsReady(this.db, task)) continue;
+          const action = this.db.dependencyRecoveryAction(task, repaired.has(task.id));
+          if (action === 'skip') continue;
+          const ready = this.db.updateTaskRaw(task.id, { status: 'ready' })!;
+          if (action === 'dispatch' && !queuedTasks.has(task.id)) {
+            this.dispatchTasks([ready], 'task.dependencies_met', 0);
+          }
+        }
+      }
+    });
   }
 
   stop(): void {
@@ -138,10 +153,11 @@ export class BlackboardEngine {
       dequeue();
       return;
     }
-    if (req.entityKind === 'task' && req.entityId && req.triggerEvent !== 'task.awaiting_review') {
+    if (req.entityKind === 'task' && req.entityId) {
       const task = this.db.getTask(req.entityId);
+      const expectedStatus = req.triggerEvent === 'task.awaiting_review' ? 'awaiting_review' : 'ready';
       if (!task || !taskInputsReady(this.db, task) || task.status === 'done' ||
-          (req.triggerEvent !== 'human.task_wake' && task.status !== 'ready')) {
+          (req.triggerEvent !== 'human.task_wake' && task.status !== expectedStatus)) {
         dequeue();
         return;
       }
@@ -415,17 +431,9 @@ export class BlackboardEngine {
       taskId: task.id,
       actor: 'watcher',
       status: nextTaskStatus,
-      outcome: 'error',
+      outcome: outcomeNeedsHumanDecision(task.outcome) ? task.outcome : 'error',
       summary: `Watched job ${job.id} ${reason}: ${job.matchedError ?? 'see log'}`,
       artifactPaths: [job.logPath],
-    });
-    this.db.updateProject(project.id, { stage: 'paused' });
-    this.db.insertHumanRequest({
-      projectId: project.id,
-      agentId: job.registeredByAgentId,
-      taskId: task.id,
-      topic: `实验 Job ${job.id} 异常 (${reason})`,
-      details: `${job.matchedError ?? ''}\n\nLog tail:\n${job.lastLogTail.slice(-800)}`,
     });
     this.db.recordEvent({
       projectId: project.id,
@@ -434,6 +442,18 @@ export class BlackboardEngine {
       entityKind: 'job',
       entityId: job.id,
       payload: { taskId: task.id, error: job.matchedError },
+    });
+    if (!taskProposalActive(this.db, task)) {
+      this.invalidate(project.id);
+      return;
+    }
+    this.db.updateProject(project.id, { stage: 'paused' });
+    this.db.insertHumanRequest({
+      projectId: project.id,
+      agentId: job.registeredByAgentId,
+      taskId: task.id,
+      topic: `实验 Job ${job.id} 异常 (${reason})`,
+      details: `${job.matchedError ?? ''}\n\nLog tail:\n${job.lastLogTail.slice(-800)}`,
     });
     this.notifyHuman(
       project.id,
@@ -463,6 +483,7 @@ export class BlackboardEngine {
 
   handleTaskAwaitingReview(task: Task, hopCount = 0): void {
     this.invalidate(task.projectId);
+    if (!taskProposalActive(this.db, task)) return;
     const proposal = task.proposalId ? this.db.getProposal(task.proposalId) : null;
     const reviewerId =
       proposal?.reviewerAgentId ??
@@ -491,7 +512,7 @@ export class BlackboardEngine {
   }
 
   handleTaskCompleted(task: Task): void {
-    if (!task.proposalId) return;
+    if (!task.proposalId || !taskProposalActive(this.db, task)) return;
     const proposalTasks = this.db
       .listTasks(task.projectId)
       .filter((t) => t.proposalId === task.proposalId);

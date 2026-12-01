@@ -352,7 +352,8 @@ test('E2E mocked workflow via HTTP + Streamable HTTP MCP + Watcher + maxAutoHops
     assert.equal(propRes.status, 201);
     const { proposal } = (await propRes.json()) as { proposal: { id: string } };
 
-    await waitFor(() => runtime.db.getProposal(proposal.id)?.status === 'pending_approval');
+    await waitFor(() => runtime.db.getProposal(proposal.id)?.status === 'pending_approval' &&
+      runtime.db.getAgent(reviewer.id)?.status === 'sleeping');
     assert.equal(runtime.db.getAgent(reviewer.id)?.nativeSessionId, 'mock_rev_sess_1');
 
     // 2. Human freezes proposal -> auto-wakes executor -> registers job -> sleeps.

@@ -46,8 +46,86 @@ async function board(t: TestContext) {
     assert.equal(res.status, 201);
     return (await res.json()).proposal.id as string;
   }
-  return { app, db, engine, project, mock, reviewer, executor, post, tool, propose, options };
+  function review(id: string, tasks: {title: string; depends_on?: string[]}[]) {
+    return tool(reviewer.id, 'bb_submit_review', {
+      proposal_id: id, summary: 'review', verdict: 'approve_with_notes', proposed_tasks: tasks,
+    });
+  }
+  return { app, db, engine, project, mock, reviewer, executor, post, tool, propose, review, options };
 }
+
+test('only the human update endpoint can release negative or inconclusive results', async t => {
+  const { project, db, mock, reviewer, executor, tool, post, propose, review } = await board(t);
+  for (const outcome of ['negative', 'inconclusive']) {
+    const id = await propose(outcome);
+    assert(!review(id, [{ title: 'T1 study' }, { title: 'T2 analyze', depends_on: ['T1'] }]).isError);
+    await post('/api/proposals/' + id + '/freeze', { wakeExecutor: false });
+    const [parent, child] = db.listTasks(project.id).filter(task => task.proposalId === id);
+    const update = (args: Record<string, unknown>) => tool(reviewer.id, 'bb_update_task', { task_id: parent.id, ...args });
+    assert(update({ status: 'done', outcome }).isError);
+    assert(!tool(executor.id, 'bb_update_task', {task_id: parent.id, status: 'awaiting_review', outcome}).isError);
+    await waitUntil(() => db.getAgent(reviewer.id)?.status === 'sleeping' && mock.calls.some(c => c.prompt.includes(parent.id)));
+    for (const args of [{ status: 'done' }, { status: 'done', agent_id: 'human' }, { status: 'awaiting_review', outcome: 'positive' }]) {
+      assert(update(args).isError);
+    }
+    assert.equal(db.getTask(parent.id)?.status, 'awaiting_review');
+    assert.equal(db.getTask(child.id)?.status, 'pending');
+    assert(!mock.calls.some(c => c.prompt.includes(child.id)));
+    assert((await post('/api/tasks/' + parent.id + '/update', { status: 'done' })).ok);
+    await waitUntil(() => mock.calls.some(c => c.prompt.includes(child.id)));
+    assert.equal(db.getTask(parent.id)?.outcome, outcome);
+  }
+});
+
+test('a task prefix in this batch wins over an archived exact title', async t => {
+  const { project, db, mock, post, propose, review } = await board(t);
+  const old = await propose('Old plan');
+  assert(!review(old, [{ title: 'T1' }]).isError);
+  await post('/api/proposals/' + old + '/freeze', { wakeExecutor: false });
+  const historical = db.listTasks(project.id)[0];
+  await post('/api/tasks/' + historical.id + '/update', { status: 'done' });
+  await post('/api/proposals/' + old + '/complete');
+  const id = await propose('New plan');
+  assert(!review(id, [{ title: 'T1 Gather data' }, { title: 'T2 Analyze', depends_on: ['T1'] }]).isError);
+  await post('/api/proposals/' + id + '/freeze');
+  const [first, second] = db.listTasks(project.id).filter(task => task.proposalId === id);
+  assert.deepEqual(second.dependsOn, [first.id]);
+  assert.equal(second.status, 'pending');
+  await waitUntil(() => mock.calls.length > 0);
+  assert.equal(mock.calls.length, 1);
+  assert(mock.calls[0].prompt.includes(first.id));
+});
+
+test('archiving suppresses queued reviews and late Watcher handoffs while retaining job results', async t => {
+  const { app, project, db, engine, mock, executor, reviewer, tool, post, propose, options } = await board(t);
+  const id = await propose('Archive during work');
+  const res = await post('/api/proposals/' + id + '/freeze', { wakeExecutor: false });
+  const task = (await res.json()).unlockedTasks[0];
+  const log = path.join(options.homeDir, 'job.log');
+  assert(!tool(executor.id, 'bb_register_job', {
+    task_id: task.id, log_path: log, done_marker: path.join(options.homeDir, 'blackboard.db'),
+  }).isError);
+  // Hold a review in the reviewer's queue until the human has archived the proposal.
+  let release!: () => void;
+  mock.setHandler(async req => {
+    if (req.triggerEvent === 'human.manual_wake') await new Promise<void>(resolve => { release = resolve; });
+    return { success: true, nativeSessionId: 'review', outputSummary: '', exitCode: 0 };
+  });
+  const active = engine.wakeAgent({ agentId: reviewer.id, projectId: project.id, triggerEvent: 'human.manual_wake', instruction: 'hold' });
+  await waitUntil(() => mock.calls.length === 1);
+  const queued = engine.wakeAgent({ agentId: reviewer.id, projectId: project.id, triggerEvent: 'task.awaiting_review', entityKind: 'task', entityId: task.id, instruction: 'review' });
+  assert((await post('/api/proposals/' + id + '/complete')).ok);
+  const stage = db.getProject(project.id)?.stage;
+  const job = app.watcher.inspectJob(db.listJobs(project.id)[0]);
+  assert.equal(job.status, 'completed');
+  assert(db.getTask(task.id)?.artifactPaths.includes(log));
+  assert.equal(db.getProject(project.id)?.stage, stage);
+  assert.equal(db.listQueuedWakes().length, 1);
+  release();
+  await Promise.all([active, queued]);
+  assert.equal(mock.calls.length, 1);
+  assert.equal(db.listQueuedWakes().length, 0);
+});
 
 test('completing A cannot release or dispatch the unapproved tasks of B', async t => {
   const { db, project, mock, reviewer, executor, post, tool, propose } = await board(t);
@@ -284,6 +362,109 @@ test('recoverInterruptedRuns repairs legacy title-based dependsOn references int
 
   assert.deepEqual(db.getTask(t2.id)?.dependsOn, [t1.id]);
   assert.deepEqual(db.getTask(t3.id)?.dependsOn, [t2.id]);
+});
+
+test('invalid dependency graphs fail before saving the review or freezing legacy tasks', async t => {
+  const { project, db, mock, post, propose, review } = await board(t);
+  const id = await propose('Validate before freeze');
+  const cases = [
+    [{ title: 'A1 one', depends_on: ['A2'] }, { title: 'A2 two', depends_on: ['A1'] }],
+    [{ title: 'B1 typo', depends_on: ['B9'] }],
+    [{ title: 'C1 self', depends_on: ['C1'] }],
+    [{ title: 'D1 first' }, { title: 'D1 second' }, { title: 'D2 ambiguous', depends_on: ['D1'] }],
+    [{ title: 'E1 gather' }, { title: 'E2 typo', depends_on: ['E1 wrong title'] }],
+  ];
+  for (const tasks of cases) {
+    const result = review(id, tasks);
+    assert(result.isError);
+    assert.match(JSON.stringify(result.data), /VALIDATION_ERROR/);
+    assert(JSON.stringify(result.data).includes(tasks.at(-1)!.title));
+    assert.equal(db.listTasks(project.id).length, 0);
+    assert.equal(db.getProposal(id)?.status, 'draft');
+  }
+  assert(!review(id, [{ title: 'Valid retry' }]).isError);
+  db.insertTask({ projectId: project.id, proposalId: id, title: 'Legacy typo', dependsOn: ['missing'], createdBy: 'reviewer' });
+  const frozen = await post('/api/proposals/' + id + '/freeze');
+  assert.equal(frozen.status, 409);
+  assert.match((await frozen.json()).error, /Legacy typo.*missing/);
+  assert.equal(db.getProposal(id)?.status, 'pending_approval');
+  const invalidTask = await post('/api/tasks', { projectId: project.id, title: 'Standalone', dependsOn: ['missing'] });
+  assert.equal(invalidTask.status, 409);
+  assert.equal(mock.calls.length, 0);
+});
+
+test('restart restores eligible legacy work once and respects a freeze without dispatch', async t => {
+  const { app, project, db, mock, post, propose, review, options } = await board(t);
+  const prepare = async (title: string) => {
+    const id = await propose(title);
+    assert(!review(id, [{title: 'T1 Gather'}, {title: 'T2 Score', depends_on: ['T1']}]).isError);
+    const [parent, child] = db.listTasks(project.id).filter(task => task.proposalId === id);
+    db.db.prepare('UPDATE tasks SET depends_on_json=? WHERE id=?').run('["T1 Gather"]', child.id);
+    return { id, parent, child };
+  };
+  // Simulate pre-validation boards. Historically freezing did not reject raw titles.
+  function freezeLegacy(id: string, wakeExecutor?: boolean) {
+    db.updateProposalRaw(id, { status: 'frozen' });
+    db.recordEvent({ projectId: project.id, type: 'proposal.frozen', actor: 'human',
+      entityKind: 'proposal', entityId: id, payload: { wakeExecutor } });
+  }
+  const running = await prepare('Parent finishes after freeze');
+  freezeLegacy(running.id);
+  await post('/api/tasks/' + running.parent.id + '/update', { status: 'done' });
+  const manual = await prepare('Frozen without dispatch');
+  await post('/api/tasks/' + manual.parent.id + '/update', { status: 'done' });
+  freezeLegacy(manual.id, false);
+  // A repeated completion is idempotent, including when recovering from old event history.
+  await post('/api/tasks/' + manual.parent.id + '/update', { status: 'done' });
+  const unknown = await prepare('Legacy freeze with unknown dispatch intent');
+  await post('/api/tasks/' + unknown.parent.id + '/update', { status: 'done' });
+  freezeLegacy(unknown.id);
+  const started = await prepare('Known freeze and already queued wake');
+  await post('/api/tasks/' + started.parent.id + '/update', { status: 'done' });
+  freezeLegacy(started.id, true);
+  db.queueWake({projectId: project.id, agentId: started.child.assigneeAgentId!, triggerEvent: 'proposal.frozen',
+    entityKind: 'task', entityId: started.child.id, instruction: 'Resume ' + started.child.id});
+  const draft = await prepare('Draft with completed parent');
+  await post('/api/tasks/' + draft.parent.id + '/update', { status: 'done' });
+  assert.equal(mock.calls.length, 0);
+  await app.close();
+  for (let i = 0; i < 2; i++) {
+    const resumed = await startBlackboardApp(options);
+    try {
+      await waitUntil(() => resumed.db.listQueuedWakes().length === 0 && resumed.db.getAgent(running.child.assigneeAgentId!)?.status === 'sleeping');
+      for (const { parent, child } of [running, manual, unknown, started]) {
+        assert.deepEqual(resumed.db.getTask(child.id)?.dependsOn, [parent.id]);
+        assert.equal(resumed.db.getTask(child.id)?.status, 'ready');
+      }
+      assert.equal(resumed.db.getTask(draft.child.id)?.status, 'pending');
+      assert.deepEqual(mock.calls.map(c => c.triggerEvent), ['proposal.frozen', 'task.dependencies_met']);
+      assert(mock.calls[0].prompt.includes(started.child.id));
+      assert(mock.calls[1].prompt.includes(running.child.id));
+    } finally { await resumed.close(); }
+  }
+});
+
+test('finishing one proposal notifies once even when it dispatches work in another', async t => {
+  const { project, db, mock, engine, reviewer, tool, post, propose, review } = await board(t);
+  const notices = t.mock.method(engine, 'notifyHuman');
+  for (const source of ['HTTP', 'MCP']) {
+    const a = await propose('Upstream ' + source);
+    const first = (await (await post('/api/proposals/' + a + '/freeze', { wakeExecutor: false })).json()).unlockedTasks[0];
+    const b = await propose('Downstream ' + source);
+    assert(!review(b, [{ title: 'Analyze', depends_on: [first.id] }]).isError);
+    await post('/api/proposals/' + b + '/freeze', { wakeExecutor: false });
+    notices.mock.resetCalls();
+    for (let i = 0; i < 2; i++) {
+      if (source === 'HTTP') assert((await post('/api/tasks/' + first.id + '/update', { status: 'done' })).ok);
+      else assert(!tool(reviewer.id, 'bb_update_task', { task_id: first.id, status: 'done' }).isError);
+    }
+    const task = db.listTasks(project.id).find(t => t.proposalId === b)!;
+    await waitUntil(() => mock.calls.some(c => c.prompt.includes(task.id)));
+    assert.equal(db.getTask(task.id)?.status, 'ready');
+    const completed = notices.mock.calls.filter(c => c.arguments[1] === '冻结方案全部任务已完成');
+    assert.equal(completed.length, 1);
+    assert(completed[0].arguments[2].includes('Upstream ' + source));
+  }
 });
 
 test('frozen 3-task DAG completes T1 -> T2 -> T3 autonomously under maxAutoHops=2', async t => {
