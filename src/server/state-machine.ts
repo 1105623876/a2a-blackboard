@@ -411,7 +411,9 @@ export function completeProposal(
     );
   }
   const updated = db.updateProposalRaw(proposal.id, { status: 'completed' })!;
-  db.updateProject(proposal.projectId, { stage: 'exploring' });
+  if (!db.listProposals(proposal.projectId).some(p => p.status === 'frozen')) {
+    db.updateProject(proposal.projectId, { stage: 'exploring' });
+  }
   db.recordEvent({
     projectId: proposal.projectId,
     type: 'proposal.completed',
@@ -538,6 +540,7 @@ export function resolveAmendment(
   });
 
   db.updateProposalRaw(oldProposal.id, { status: 'superseded' });
+  db.moveOpenTasks(oldProposal.id, newProposal.id);
 
   const resolved = db.resolveAmendmentRaw(amendment.id, {
     status: 'approved',
@@ -558,20 +561,38 @@ export function resolveAmendment(
   return { amendment: resolved, newProposal };
 }
 
+// A standalone task has no proposal approval gate.
+export function taskInputsReady(db: BlackboardDB, task: Pick<Task, 'projectId' | 'proposalId' | 'dependsOn'>): boolean {
+  if (task.proposalId) {
+    const proposal = db.getProposal(task.proposalId);
+    if (proposal?.status !== 'frozen' || proposal.projectId !== task.projectId) return false;
+  }
+  return task.dependsOn.every((id) => {
+    const dependency = db.getTask(id);
+    return dependency?.projectId === task.projectId && dependency.status === 'done';
+  });
+}
+
+export function requireTaskInputs(db: BlackboardDB, task: Task): void {
+  if (!taskInputsReady(db, task)) {
+    throw new BlackboardError('INVALID_TRANSITION', '请先冻结所属方案并完成前置任务。');
+  }
+}
+
 export function unlockDependentTasks(
   db: BlackboardDB,
   projectId: string,
-  proposalId?: string
+  proposalId?: string,
+  completedDependency?: string
 ): Task[] {
   const allTasks = db.listTasks(projectId);
-  const doneSet = new Set(allTasks.filter((t) => t.status === 'done').map((t) => t.id));
   const unlocked: Task[] = [];
 
   for (const t of allTasks) {
     if (proposalId && t.proposalId !== proposalId) continue;
     if (t.status !== 'pending') continue;
-    const depsMet = t.dependsOn.every((depId) => doneSet.has(depId));
-    if (depsMet) {
+    if (completedDependency && !t.dependsOn.includes(completedDependency)) continue;
+    if (taskInputsReady(db, t)) {
       const updated = db.updateTaskRaw(t.id, { status: 'ready' });
       if (updated) unlocked.push(updated);
     }
@@ -605,6 +626,8 @@ export function updateTaskState(
     effectiveStatus = 'awaiting_review';
   }
 
+  if (['ready', 'running', 'watching_job'].includes(effectiveStatus)) requireTaskInputs(db, existing);
+
   const mergedArtifacts = input.artifactPaths
     ? Array.from(new Set([...existing.artifactPaths, ...input.artifactPaths]))
     : existing.artifactPaths;
@@ -630,8 +653,8 @@ export function updateTaskState(
   }
 
   let unlockedTasks: Task[] = [];
-  if (effectiveStatus === 'done') {
-    unlockedTasks = unlockDependentTasks(db, existing.projectId);
+  if (effectiveStatus === 'done' && existing.status !== 'done') {
+    unlockedTasks = unlockDependentTasks(db, existing.projectId, undefined, existing.id);
   }
 
   if (effectiveStatus === 'awaiting_review') {

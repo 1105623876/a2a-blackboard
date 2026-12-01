@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentConfig, Project, ProjectSnapshot, Proposal } from '../shared/types.js';
 import { api } from './api.js';
 
@@ -44,11 +44,14 @@ function humanStatusLabel(status: string): string {
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
+  const selectedProject = useRef('');
+  const snapshotRequest = useRef(0);
   const [snapshot, setSnapshot] = useState<ProjectSnapshot | null>(null);
 
   const [editingWorkspace, setEditingWorkspace] = useState(false);
   const [workspaceInput, setWorkspaceInput] = useState('');
 
+  const [answers, setAnswers] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [erasingIds, setErasingIds] = useState<Record<string, boolean>>({});
@@ -63,13 +66,6 @@ export default function App() {
   const [noteText, setNoteText] = useState('');
   const [noteToAgent, setNoteToAgent] = useState('');
   const [noteWake, setNoteWake] = useState(false);
-
-  // Add task inline inside frozen section
-  const [showAddTask, setShowAddTask] = useState(false);
-  const [newTaskTitle, setNewTaskTitle] = useState('');
-
-  // Expand frozen proposal body
-  const [expandFrozenBody, setExpandFrozenBody] = useState(false);
 
   // New project modal
   const [showNewProject, setShowNewProject] = useState(false);
@@ -94,17 +90,32 @@ export default function App() {
 
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
 
+  const selectProject = useCallback((id: string) => {
+    if (selectedProject.current === id) return;
+    selectedProject.current = id;
+    snapshotRequest.current++;
+    setActiveProjectId(id);
+    setSnapshot(null);
+    setDrawerAgent(null);
+    setIsCreatingAgent(false);
+    setEditingWorkspace(false);
+    setNoteToAgent('');
+    setNoteWake(false);
+  }, []);
+
   const refreshProjects = useCallback(async () => {
     const res = await api.listProjects();
     setProjects(res.projects);
-    if (!activeProjectId && res.projects.length > 0) {
-      setActiveProjectId(res.projects[0].id);
+    if (!selectedProject.current && res.projects.length > 0) {
+      selectProject(res.projects[0].id);
     }
-  }, [activeProjectId]);
+  }, [selectProject]);
 
   const refreshSnapshot = useCallback(async (projectId: string) => {
-    if (!projectId) return;
+    if (selectedProject.current !== projectId) return;
+    const request = ++snapshotRequest.current;
     const snap = await api.getSnapshot(projectId);
+    if (request !== snapshotRequest.current || snap.project.id !== selectedProject.current) return;
     setSnapshot(snap);
     setWorkspaceInput(snap.project.workspaceDir);
   }, []);
@@ -203,11 +214,6 @@ export default function App() {
     }
   };
 
-  const openFrozenProposal = useMemo<Proposal | null>(
-    () => snapshot?.proposals.find((p) => p.status === 'frozen') ?? null,
-    [snapshot]
-  );
-
   const activeProposals = useMemo(
     () =>
       snapshot?.proposals.filter((p) =>
@@ -222,14 +228,35 @@ export default function App() {
   );
 
   const activeJobs = useMemo(
-    () => snapshot?.jobs.filter((j) => j.status === 'running' || j.status === 'failed' || j.status === 'timed_out') ?? [],
+    () =>
+      snapshot?.jobs.filter(
+        (j) => j.status === 'running' || j.status === 'failed' || j.status === 'timed_out'
+      ) ?? [],
     [snapshot]
   );
+
+  const taskById = new Map(snapshot?.tasks.map(t => [t.id, t]));
+  const visibleProposalIds = new Set(activeTasks.map(t => t.proposalId));
+  for (const job of activeJobs) visibleProposalIds.add(taskById.get(job.taskId)?.proposalId ?? null);
+  const workGroups: (Proposal | null)[] = snapshot?.proposals.filter(p =>
+    p.status === 'frozen' || visibleProposalIds.has(p.id)) ?? [];
+  if (visibleProposalIds.has(null)) workGroups.push(null);
 
   const activeNotes = useMemo(
     () => snapshot?.messages.filter((m) => !m.resolved) ?? [],
     [snapshot]
   );
+
+  const agentNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const a of snapshot?.agents ?? []) {
+      map.set(a.id, a.name);
+    }
+    map.set('human', '你');
+    return map;
+  }, [snapshot]);
+
+  const displayActor = (id: string | null) => (id ? agentNameById.get(id) ?? id : '');
 
   const pendingAmendments = useMemo(
     () => snapshot?.amendments.filter((a) => a.status === 'pending') ?? [],
@@ -256,13 +283,13 @@ export default function App() {
     const hasReview = activeProposals.some(
       (p) => p.status === 'under_review' || p.status === 'pending_approval'
     );
-    const hasFrozen = Boolean(openFrozenProposal);
+    const hasFrozen = snapshot?.proposals.some(p => p.status === 'frozen') ?? false;
     const hasExec = activeTasks.length > 0 || activeJobs.some((j) => j.status === 'running');
     const hasFindings = activeNotes.some(
       (m) => m.kind === 'finding' || m.kind === 'review' || m.outcome !== null
     );
     return { hasDraft, hasReview, hasFrozen, hasExec, hasFindings };
-  }, [activeProposals, openFrozenProposal, activeTasks, activeJobs, activeNotes]);
+  }, [activeProposals, snapshot, activeTasks, activeJobs, activeNotes]);
 
   const handleWriteProposal = (askReview: boolean) => {
     if (!snapshot || !draftBody.trim()) return;
@@ -284,11 +311,18 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      <svg className="chalk-grain" aria-hidden="true">
+        <filter id="chalkNoise">
+          <feTurbulence type="fractalNoise" baseFrequency="0.82" numOctaves="3" stitchTiles="stitch" />
+        </filter>
+        <rect width="100%" height="100%" filter="url(#chalkNoise)" />
+      </svg>
+
       {(notice || errorMsg) && (
         <div className={`toast-banner ${errorMsg ? 'error' : ''}`}>
           <span>{errorMsg ?? notice}</span>
           <button
-            className="small ghost"
+            className="btn-link"
             onClick={() => {
               setNotice(null);
               setErrorMsg(null);
@@ -299,14 +333,14 @@ export default function App() {
         </div>
       )}
 
-      {/* TOP CHALK TRAY */}
+      {/* TOP SINGLE-LINE CHALK TRAY */}
       <header className="chalk-tray">
         <div className="tray-left">
           <span className="brand-mark">A2A Blackboard</span>
           <select
             className="project-select"
             value={activeProjectId}
-            onChange={(e) => setActiveProjectId(e.target.value)}
+            onChange={(e) => selectProject(e.target.value)}
             aria-label="选择项目"
           >
             {projects.map((p) => (
@@ -316,7 +350,7 @@ export default function App() {
             ))}
           </select>
           <button
-            className="small ghost"
+            className="btn-link"
             title="新建黑板项目"
             onClick={() => setShowNewProject(true)}
           >
@@ -325,12 +359,12 @@ export default function App() {
 
           {snapshot && !editingWorkspace && (
             <button
-              className="workspace-chip"
+              className="workspace-trigger"
               title={`当前工作目录: ${snapshot.project.workspaceDir}（点击修改）`}
               onClick={() => setEditingWorkspace(true)}
             >
               <span className={`status-dot ${snapshot.workspaceExists ? 'ok' : 'bad'}`} />
-              <span>📁 {shortFolder(snapshot.project.workspaceDir)}</span>
+              <span className="path-text">{shortFolder(snapshot.project.workspaceDir)}</span>
             </button>
           )}
 
@@ -339,11 +373,11 @@ export default function App() {
               <input
                 value={workspaceInput}
                 onChange={(e) => setWorkspaceInput(e.target.value)}
-                placeholder="/Users/yui/Dev/..."
+                placeholder="/path/to/research-project"
                 autoFocus
               />
               <button
-                className="small chalk-mint"
+                className="btn-primary-mint"
                 onClick={() =>
                   void runAction(async () => {
                     await api.updateProject(snapshot.project.id, { workspaceDir: workspaceInput });
@@ -354,7 +388,7 @@ export default function App() {
                 保存
               </button>
               <button
-                className="small ghost"
+                className="btn-link"
                 onClick={() => {
                   setWorkspaceInput(snapshot.project.workspaceDir);
                   setEditingWorkspace(false);
@@ -371,7 +405,7 @@ export default function App() {
             {snapshot.agents.map((agent) => (
               <button
                 key={agent.id}
-                className="agent-dot-btn"
+                className="agent-btn"
                 onClick={() => void openAgentDrawer(agent)}
                 title={`${agent.name} (${agent.harness}) · 点击查看详情或手动唤醒`}
               >
@@ -380,7 +414,7 @@ export default function App() {
               </button>
             ))}
             <button
-              className="small ghost"
+              className="btn-link"
               onClick={() => {
                 setIsCreatingAgent(true);
                 setDrawerAgent(null);
@@ -397,84 +431,100 @@ export default function App() {
             >
               + Agent
             </button>
-            <button
-              className="small ghost"
-              onClick={() => setShowHistoryDrawer(true)}
-            >
-              已擦除 / 历史 ({archivedCount})
+            <button className="btn-link tabular" onClick={() => setShowHistoryDrawer(true)}>
+              历史 ({archivedCount})
             </button>
           </div>
         )}
       </header>
 
-      {/* MAIN BLACKBOARD FLOW */}
+      {/* MAIN BLACKBOARD CANVAS */}
       {snapshot && (
         <main className="chalkboard-canvas">
-          {/* Natural Flow Indicator */}
-          <div className="flow-breadcrumb">
-            <span className={`flow-step ${activeStageFlags.hasDraft ? 'active' : ''}`}>写上想法</span>
-            <span className="flow-arrow">→</span>
-            <span className={`flow-step ${activeStageFlags.hasReview ? 'active' : ''}`}>审阅批注</span>
-            <span className="flow-arrow">→</span>
-            <span className={`flow-step ${activeStageFlags.hasFrozen ? 'active' : ''}`}>拍板冻结</span>
-            <span className="flow-arrow">→</span>
-            <span className={`flow-step ${activeStageFlags.hasExec ? 'active' : ''}`}>实验推进</span>
-            <span className="flow-arrow">→</span>
-            <span className={`flow-step ${activeStageFlags.hasFindings ? 'active' : ''}`}>结论留证</span>
+          {/* Masthead */}
+          <div className="board-masthead">
+            <div>
+              <h1 className="board-project-title">{snapshot.project.name}</h1>
+              {snapshot.project.goal && (
+                <p className="board-project-goal">{snapshot.project.goal}</p>
+              )}
+            </div>
+            <nav className="flow-track" aria-label="研究阶段流向">
+              <span className={`flow-node ${activeStageFlags.hasDraft ? 'active' : ''}`}>写上想法</span>
+              <span className="flow-sep">→</span>
+              <span className={`flow-node ${activeStageFlags.hasReview ? 'active' : ''}`}>审阅批注</span>
+              <span className="flow-sep">→</span>
+              <span className={`flow-node ${activeStageFlags.hasFrozen ? 'active' : ''}`}>拍板冻结</span>
+              <span className="flow-sep">→</span>
+              <span className={`flow-node ${activeStageFlags.hasExec ? 'active' : ''}`}>实验推进</span>
+              <span className="flow-sep">→</span>
+              <span className={`flow-node ${activeStageFlags.hasFindings ? 'active' : ''}`}>结论留证</span>
+            </nav>
           </div>
 
-          {/* Urgent Human Alerts (only when present) */}
+          {/* Urgent Human Alerts (only rendered when present) */}
           {(openHumanRequests.length > 0 || pendingAmendments.length > 0) && (
-            <section className="alerts-stack">
+            <section className="alerts-band">
               {openHumanRequests.map((hr) => (
-                <div className="alert-chalk" key={hr.id}>
-                  <div className="card-top">
-                    <strong style={{ color: 'var(--chalk-yellow)' }}>✋ 待你裁决：{hr.topic}</strong>
-                    <span className="chalk-chip yellow">{hr.agentId}</span>
+                <div className="alert-item" key={hr.id}>
+                  <div className="entry-head">
+                    <strong style={{ color: 'var(--chalk-amber)' }}>待你裁决：{hr.topic}</strong>
+                    <span className="status-label amber">{hr.agentId}</span>
                   </div>
-                  {hr.details && <div className="chalk-body">{hr.details}</div>}
+                  {hr.details && <div className="entry-prose">{hr.details}</div>}
                   <div className="row-actions">
+                    {hr.options.length === 0 && (
+                      <form className="row-actions" onSubmit={e => {
+                        e.preventDefault();
+                        const answer = answers[hr.id]?.trim();
+                        if (answer) void runAction(() => api.resolveHumanRequest(hr.id, answer));
+                      }}>
+                        <input aria-label="裁决内容" placeholder="写下裁决" value={answers[hr.id] ?? ''}
+                          onChange={e => setAnswers({ ...answers, [hr.id]: e.target.value })} />
+                        <button disabled={!answers[hr.id]?.trim()}>答复并继续</button>
+                      </form>
+                    )}
                     {hr.options.map((opt) => (
                       <button
                         key={opt}
-                        className="small chalk-yellow"
+                        className="btn-primary-amber"
                         onClick={() => void runAction(() => api.resolveHumanRequest(hr.id, opt))}
                       >
                         {opt}
                       </button>
                     ))}
                     <button
-                      className="small"
+                      className="btn-link"
                       onClick={() =>
-                        void runAction(() => api.resolveHumanRequest(hr.id, 'Handled by human'))
+                        void runAction(() => api.resolveHumanRequest(hr.id, 'Handled by human', false))
                       }
                     >
-                      已处理 · 擦掉
+                      已处理并擦掉
                     </button>
                   </div>
                 </div>
               ))}
 
               {pendingAmendments.map((amd) => (
-                <div className="alert-chalk" key={amd.id}>
-                  <div className="card-top">
-                    <strong style={{ color: 'var(--chalk-yellow)' }}>
-                      ✎ 冻结方案修订请求：{amd.reason}
+                <div className="alert-item" key={amd.id}>
+                  <div className="entry-head">
+                    <strong style={{ color: 'var(--chalk-amber)' }}>
+                      冻结方案修订请求：{amd.reason}
                     </strong>
-                    <span className="chalk-chip yellow">{amd.requestedByAgentId}</span>
+                    <span className="status-label amber">{amd.requestedByAgentId}</span>
                   </div>
-                  <div className="chalk-body">{amd.proposedDiff}</div>
+                  <div className="entry-prose">{amd.proposedDiff}</div>
                   <div className="row-actions">
                     <button
-                      className="small chalk-mint"
+                      className="btn-primary-mint"
                       onClick={() =>
                         void runAction(() => api.resolveAmendment(amd.id, true, 'Approved'))
                       }
                     >
-                      批准修订（生成新冻结版）
+                      批准修订并生成新版
                     </button>
                     <button
-                      className="small chalk-danger"
+                      className="btn-danger-link"
                       onClick={() =>
                         void runAction(() => api.resolveAmendment(amd.id, false, 'Rejected'))
                       }
@@ -487,492 +537,322 @@ export default function App() {
             </section>
           )}
 
-          {/* ZONE 1: WRITE ONTO BOARD */}
-          <section className="chalk-composer">
-            <textarea
-              value={draftBody}
-              onChange={(e) => setDraftBody(e.target.value)}
-              placeholder="在黑板上写下一个想法、假说或实验方案…（第一行自动作为标题，支持直接粘贴 Antigravity 讨论结论）"
-              rows={draftBody.includes('\n') ? 4 : 2}
-            />
-            {showBounds && (
-              <div className="composer-extras">
-                <input
-                  value={draftCriteria}
-                  onChange={(e) => setDraftCriteria(e.target.value)}
-                  placeholder="可选：完成标准（达到即停）"
+          {/* ASYMMETRIC TWO-COLUMN BOARD */}
+          <div className="board-split">
+            {/* LEFT PRIMARY COLUMN: WRITE -> REVIEW -> FREEZE -> EXECUTE */}
+            <div className="board-primary">
+              {/* Write onto Board */}
+              <section className="chalk-composer">
+                <textarea
+                  value={draftBody}
+                  onChange={(e) => setDraftBody(e.target.value)}
+                  placeholder="在黑板上写下一个想法、假说或实验方案（第一行自动作为标题，可直接粘贴讨论结论）"
+                  rows={draftBody.includes('\n') ? 4 : 2}
                 />
-                <input
-                  value={draftBounds}
-                  onChange={(e) => setDraftBounds(e.target.value)}
-                  placeholder="可选：改动边界（如仅改 eval/）"
-                />
-              </div>
-            )}
-            <div className="composer-footer">
-              <button
-                className="small ghost"
-                onClick={() => setShowBounds((v) => !v)}
-              >
-                {showBounds ? '收起边界/标准' : '+ 补充边界或完成标准'}
-              </button>
-              <div className="row-actions">
-                <button
-                  className="small chalk-primary"
-                  disabled={!draftBody.trim()}
-                  onClick={() => handleWriteProposal(false)}
-                >
-                  贴上黑板
-                </button>
-                <button
-                  className="small chalk-yellow"
-                  disabled={!draftBody.trim()}
-                  onClick={() => handleWriteProposal(true)}
-                >
-                  贴上并请 Reviewer 审
-                </button>
-              </div>
-            </div>
-          </section>
-
-          {/* ZONE 2: DISCUSSION & PENDING APPROVAL */}
-          {activeProposals.length > 0 && (
-            <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div className="section-label">
-                <span>讨论与审阅中</span>
-                <span>{activeProposals.length} 项</span>
-              </div>
-              {activeProposals.map((p) => (
-                <div
-                  key={p.id}
-                  className={`chalk-card ${erasingIds[p.id] ? 'erasing' : ''}`}
-                >
-                  <div className="card-top">
-                    <h3 className="card-title">{p.title}</h3>
-                    <span
-                      className={`chalk-chip ${
-                        p.status === 'pending_approval' || p.status === 'under_review'
-                          ? 'yellow'
-                          : ''
-                      }`}
-                    >
-                      {humanStatusLabel(p.status)} · v{p.version}
-                    </span>
-                  </div>
-
-                  {p.hypothesis && (
-                    <div style={{ color: 'var(--chalk-muted)', fontSize: 13 }}>
-                      假说：{p.hypothesis}
-                    </div>
-                  )}
-                  <div className="chalk-body">{p.body}</div>
-
-                  {(p.acceptanceCriteria || p.scopeBounds) && (
-                    <div className="mono-muted">
-                      {p.acceptanceCriteria ? `完成标准: ${p.acceptanceCriteria}` : ''}
-                      {p.acceptanceCriteria && p.scopeBounds ? '  |  ' : ''}
-                      {p.scopeBounds ? `边界: ${p.scopeBounds}` : ''}
-                    </div>
-                  )}
-
-                  {p.reviewSummary && (
-                    <div className="margin-note">
-                      <div>
-                        <strong>审稿批注（{p.reviewVerdict}）：</strong>
-                        {p.reviewSummary}
-                      </div>
-                      {p.objections.length > 0 && (
-                        <ul>
-                          {p.objections.map((o, i) => (
-                            <li key={i}>异议：{o}</li>
-                          ))}
-                        </ul>
-                      )}
-                      {p.suggestions.length > 0 && (
-                        <ul>
-                          {p.suggestions.map((s, i) => (
-                            <li key={i}>建议：{s}</li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="row-actions">
-                    {p.status === 'draft' && (
-                      <button
-                        className="small chalk-yellow"
-                        onClick={() => void runAction(() => api.requestReview(p.id))}
-                      >
-                        请 Reviewer 审阅
-                      </button>
-                    )}
-                    <button
-                      className="small chalk-mint"
-                      onClick={() => void runAction(() => api.freezeProposal(p.id, true))}
-                    >
-                      拍板冻结并执行
-                    </button>
-                    <button
-                      className="small"
-                      onClick={() => void runAction(() => api.freezeProposal(p.id, false))}
-                    >
-                      仅冻结
-                    </button>
-                    {p.status !== 'draft' && (
-                      <button
-                        className="small ghost"
-                        onClick={() =>
-                          void runAction(() => api.returnProposalToDraft(p.id, '退回重写'))
-                        }
-                      >
-                        退回草稿
-                      </button>
-                    )}
-                    <button
-                      className="small ghost"
-                      style={{ marginLeft: 'auto' }}
-                      onClick={() =>
-                        eraseWithFade(p.id, () => api.rejectProposal(p.id, '从黑板擦除'))
-                      }
-                    >
-                      ✕ 擦掉
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </section>
-          )}
-
-          {/* CONNECTOR */}
-          {(openFrozenProposal || activeTasks.length > 0 || activeJobs.length > 0) && (
-            <div className="flow-connector">↓</div>
-          )}
-
-          {/* ZONE 3: FROZEN PLAN & EXECUTION */}
-          {(openFrozenProposal || activeTasks.length > 0 || activeJobs.length > 0) && (
-            <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div className="section-label">
-                <span>已冻结推进中</span>
-                <button className="small ghost" onClick={() => setShowAddTask((v) => !v)}>
-                  {showAddTask ? '收起' : '+ 加任务'}
-                </button>
-              </div>
-
-              {showAddTask && (
-                <div className="chalk-card">
-                  <div className="row-actions">
+                {showBounds && (
+                  <div className="composer-extras">
                     <input
-                      style={{ flex: 1 }}
-                      placeholder="临时加一项待执行任务…"
-                      value={newTaskTitle}
-                      onChange={(e) => setNewTaskTitle(e.target.value)}
+                      value={draftCriteria}
+                      onChange={(e) => setDraftCriteria(e.target.value)}
+                      placeholder="可选：完成标准（达到即停）"
                     />
+                    <input
+                      value={draftBounds}
+                      onChange={(e) => setDraftBounds(e.target.value)}
+                      placeholder="可选：改动边界（如仅改 eval/）"
+                    />
+                  </div>
+                )}
+                <div className="composer-footer">
+                  <button className="btn-link" onClick={() => setShowBounds((v) => !v)}>
+                    {showBounds ? '收起边界设置' : '+ 补充边界或完成标准'}
+                  </button>
+                  <div className="row-actions">
                     <button
-                      className="small chalk-mint"
-                      onClick={() => {
-                        if (!newTaskTitle.trim()) return;
-                        const exec = snapshot.agents.find((a) => a.role === 'executor');
-                        void runAction(async () => {
-                          await api.createTask({
-                            projectId: snapshot.project.id,
-                            proposalId: openFrozenProposal?.id ?? null,
-                            title: newTaskTitle.trim(),
-                            assigneeAgentId: exec?.id ?? null,
-                            status: 'ready',
-                          });
-                          setNewTaskTitle('');
-                          setShowAddTask(false);
-                        });
-                      }}
+                      className="btn-link"
+                      disabled={!draftBody.trim()}
+                      onClick={() => handleWriteProposal(false)}
                     >
-                      添加
+                      仅贴上黑板
+                    </button>
+                    <button
+                      className="btn-primary-amber"
+                      disabled={!draftBody.trim()}
+                      onClick={() => handleWriteProposal(true)}
+                    >
+                      贴上并请 Reviewer 审
                     </button>
                   </div>
                 </div>
-              )}
+              </section>
 
-              {openFrozenProposal && (
-                <div
-                  className={`chalk-card frozen ${
-                    erasingIds[openFrozenProposal.id] ? 'erasing' : ''
-                  }`}
-                >
-                  <div className="card-top">
-                    <h3 className="card-title">
-                      🔒 {openFrozenProposal.title}{' '}
-                      <span className="mono-muted">v{openFrozenProposal.version}</span>
-                    </h3>
-                    <div className="row-actions">
-                      <button
-                        className="small ghost"
-                        onClick={() => setExpandFrozenBody((v) => !v)}
-                      >
-                        {expandFrozenBody ? '收起正文' : '展开正文'}
-                      </button>
-                      <button
-                        className="small chalk-mint"
-                        onClick={() =>
-                          eraseWithFade(openFrozenProposal.id, () =>
-                            api.completeProposal(openFrozenProposal.id)
-                          )
-                        }
-                      >
-                        ✓ 完成并擦离黑板
-                      </button>
-                    </div>
+              {/* Discussion & Pending Approval */}
+              {activeProposals.length > 0 && (
+                <section>
+                  <div className="section-head">
+                    <h2>讨论与审阅中</h2>
+                    <span className="section-count">{activeProposals.length} 项</span>
                   </div>
-                  {(expandFrozenBody || openFrozenProposal.body.length <= 240) && (
-                    <div className="chalk-body">{openFrozenProposal.body}</div>
-                  )}
-                  {(openFrozenProposal.acceptanceCriteria || openFrozenProposal.scopeBounds) && (
-                    <div className="mono-muted">
-                      {openFrozenProposal.acceptanceCriteria
-                        ? `完成标准: ${openFrozenProposal.acceptanceCriteria}`
-                        : ''}
-                      {openFrozenProposal.acceptanceCriteria && openFrozenProposal.scopeBounds
-                        ? '  |  '
-                        : ''}
-                      {openFrozenProposal.scopeBounds
-                        ? `授权边界: ${openFrozenProposal.scopeBounds}`
-                        : ''}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {activeTasks.length > 0 && (
-                <div className="tasks-list">
-                  {activeTasks.map((t) => (
-                    <div
-                      key={t.id}
-                      className={`task-row ${erasingIds[t.id] ? 'erasing' : ''}`}
-                    >
-                      <div className="card-top">
-                        <strong>{t.title}</strong>
-                        <div className="row-actions">
-                          {t.outcome && (
-                            <span
-                              className={`chalk-chip ${
-                                t.outcome === 'negative' || t.outcome === 'inconclusive'
-                                  ? 'lavender'
-                                  : t.outcome === 'error'
-                                    ? 'red'
-                                    : 'mint'
-                              }`}
-                            >
-                              {t.outcome === 'negative' ? '有效负结果' : t.outcome}
-                            </span>
-                          )}
+                  <div className="entry-list">
+                    {activeProposals.map((p) => (
+                      <article
+                        key={p.id}
+                        className={`proposal-entry ${erasingIds[p.id] ? 'erasing' : ''}`}
+                      >
+                        <div className="entry-head">
+                          <h3 className="entry-title">{p.title}</h3>
                           <span
-                            className={`chalk-chip ${
-                              t.status === 'running' || t.status === 'watching_job'
-                                ? 'mint'
-                                : t.status === 'awaiting_review'
-                                  ? 'yellow'
-                                  : t.status === 'failed' || t.status === 'blocked'
-                                    ? 'red'
-                                    : ''
+                            className={`status-label ${
+                              p.status === 'pending_approval' || p.status === 'under_review'
+                                ? 'amber'
+                                : 'muted'
                             }`}
                           >
-                            {humanStatusLabel(t.status)}
+                            {humanStatusLabel(p.status)} · v{p.version}
                           </span>
                         </div>
-                      </div>
 
-                      {t.summary && <div className="chalk-body">{t.summary}</div>}
-                      {t.artifactPaths.length > 0 && (
+                        {p.hypothesis && (
+                          <div className="entry-meta">假说：{p.hypothesis}</div>
+                        )}
+                        <div className="entry-prose">{p.body}</div>
+
+                        {(p.acceptanceCriteria || p.scopeBounds) && (
+                          <div className="entry-meta">
+                            {p.acceptanceCriteria ? `完成标准: ${p.acceptanceCriteria}` : ''}
+                            {p.acceptanceCriteria && p.scopeBounds ? ' · ' : ''}
+                            {p.scopeBounds ? `边界: ${p.scopeBounds}` : ''}
+                          </div>
+                        )}
+
+                        {p.reviewSummary && (
+                          <div className="margin-callout">
+                            <div className="margin-callout-title">
+                              审稿批注（{p.reviewVerdict}）
+                            </div>
+                            <div>{p.reviewSummary}</div>
+                            {p.objections.length > 0 && (
+                              <ul>
+                                {p.objections.map((o, i) => (
+                                  <li key={i}>异议：{o}</li>
+                                ))}
+                              </ul>
+                            )}
+                            {p.suggestions.length > 0 && (
+                              <ul>
+                                {p.suggestions.map((s, i) => (
+                                  <li key={i}>建议：{s}</li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+
                         <div className="row-actions">
-                          {t.artifactPaths.map((p) => (
+                          {p.status === 'draft' ? (
                             <button
-                              key={p}
-                              className="small artifact-pill"
-                              onClick={() => {
-                                void navigator.clipboard?.writeText(p);
-                                setNotice(`已复制路径: ${p}`);
-                              }}
+                              className="btn-primary-amber"
+                              onClick={() => void runAction(() => api.requestReview(p.id))}
                             >
-                              📎 {p}
+                              请 Reviewer 审阅
                             </button>
-                          ))}
-                        </div>
-                      )}
-
-                      <div className="row-actions">
-                        <button
-                          className="small chalk-mint"
-                          onClick={() => void runAction(() => api.wakeTask(t.id))}
-                        >
-                          唤醒执行
-                        </button>
-                        <button
-                          className="small ghost"
-                          style={{ marginLeft: 'auto' }}
-                          onClick={() =>
-                            eraseWithFade(t.id, () =>
-                              api.updateTask(t.id, { status: 'done', summary: t.summary ?? '已完成并擦除' })
-                            )
-                          }
-                        >
-                          ✓ 完成并擦掉
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {activeJobs.map((j) => (
-                <div className="chalk-card" key={j.id}>
-                  <div className="card-top">
-                    <span className="mono-muted">
-                      确定性实验监工 · PID {j.pid ?? 'n/a'} · {j.logPath}
-                    </span>
-                    <span
-                      className={`chalk-chip ${
-                        j.status === 'running' ? 'mint' : j.status === 'failed' ? 'red' : 'yellow'
-                      }`}
-                    >
-                      {j.status}
-                    </span>
-                  </div>
-                  {j.matchedError && <span className="chalk-chip red">{j.matchedError}</span>}
-                  {j.lastLogTail && <div className="log-tail">{j.lastLogTail.slice(-900)}</div>}
-                </div>
-              ))}
-            </section>
-          )}
-
-          {/* ZONE 4: PINNED NOTES, FINDINGS & ERASABLE CHALK STICKIES */}
-          <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div className="section-label">
-              <span>板书便签与实验结论</span>
-              <span>{activeNotes.length} 条未擦除</span>
-            </div>
-
-            {activeNotes.length === 0 ? (
-              <div className="empty-board-hint">
-                黑板这片很干净——在上方写下一个想法，或者直接让 Antigravity 里的 Gemini 把讨论方案写上来。
-              </div>
-            ) : (
-              <div className="notes-grid">
-                {activeNotes.map((m) => {
-                  const isNeg = m.outcome === 'negative' || m.outcome === 'inconclusive';
-                  const isErr = m.outcome === 'error';
-                  return (
-                    <div
-                      key={m.id}
-                      className={`chalk-card ${isNeg ? 'negative-note' : isErr ? 'error-note' : ''} ${
-                        erasingIds[m.id] ? 'erasing' : ''
-                      }`}
-                    >
-                      <div className="card-top">
-                        <span className="mono-muted">
-                          {m.fromAgentId}
-                          {m.toAgentId ? ` → ${m.toAgentId}` : ''} · {shortTime(m.createdAt)}
-                        </span>
-                        <div className="row-actions">
-                          {m.outcome && (
-                            <span
-                              className={`chalk-chip ${
-                                isNeg ? 'lavender' : isErr ? 'red' : 'mint'
-                              }`}
+                          ) : (
+                            <button
+                              className="btn-primary-mint"
+                              onClick={() => void runAction(() => api.freezeProposal(p.id, true))}
                             >
-                              {m.outcome === 'negative' ? '有效负结果' : m.outcome}
-                            </span>
+                              拍板冻结并执行
+                            </button>
+                          )}
+                          {p.status === 'draft' && (
+                            <button
+                              className="btn-link"
+                              onClick={() => void runAction(() => api.freezeProposal(p.id, true))}
+                            >
+                              直接冻结并执行
+                            </button>
                           )}
                           <button
-                            className="small ghost"
-                            title="擦掉这条便签"
-                            onClick={() => eraseWithFade(m.id, () => api.resolveMessage(m.id, true))}
+                            className="btn-link"
+                            onClick={() => void runAction(() => api.freezeProposal(p.id, false))}
                           >
-                            ✕
+                            仅冻结
+                          </button>
+                          {p.status !== 'draft' && (
+                            <button
+                              className="btn-link"
+                              onClick={() =>
+                                void runAction(() => api.returnProposalToDraft(p.id, '退回重写'))
+                              }
+                            >
+                              退回草稿
+                            </button>
+                          )}
+                          <button
+                            className="btn-link"
+                            style={{ marginLeft: 'auto' }}
+                            onClick={() =>
+                              eraseWithFade(p.id, () => api.rejectProposal(p.id, '从黑板擦除'))
+                            }
+                          >
+                            擦掉
                           </button>
                         </div>
-                      </div>
-                      <div style={{ fontWeight: 600 }}>{m.summary}</div>
-                      {m.body && <div className="chalk-body">{m.body}</div>}
-                      {m.artifactPaths.length > 0 && (
-                        <div className="row-actions">
-                          {m.artifactPaths.map((p) => (
-                            <button
-                              key={p}
-                              className="small artifact-pill"
-                              onClick={() => {
-                                void navigator.clipboard?.writeText(p);
-                                setNotice(`已复制路径: ${p}`);
-                              }}
-                            >
-                              📎 {p}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            <div className="quick-note-bar">
-              <input
-                type="text"
-                value={noteText}
-                onChange={(e) => setNoteText(e.target.value)}
-                placeholder="顺手写一句板书批注或给某位 Agent 留话…"
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && noteText.trim()) {
-                    void runAction(async () => {
-                      await api.postMessage({
-                        projectId: snapshot.project.id,
-                        toAgentId: noteToAgent || null,
-                        kind: 'note',
-                        summary: noteText.trim(),
-                        wakeTarget: Boolean(noteToAgent && noteWake),
-                      });
-                      setNoteText('');
-                    });
-                  }
-                }}
-              />
-              <select value={noteToAgent} onChange={(e) => setNoteToAgent(e.target.value)}>
-                <option value="">全体可见</option>
-                {snapshot.agents.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    @{a.name}
-                  </option>
-                ))}
-              </select>
-              {noteToAgent && (
-                <label className="row-actions" style={{ fontSize: 12, color: 'var(--chalk-muted)' }}>
-                  <input
-                    type="checkbox"
-                    checked={noteWake}
-                    onChange={(e) => setNoteWake(e.target.checked)}
-                  />
-                  <span>立即唤醒</span>
-                </label>
+                      </article>
+                    ))}
+                  </div>
+                </section>
               )}
-              <button
-                className="small chalk-primary"
-                disabled={!noteText.trim()}
-                onClick={() =>
-                  void runAction(async () => {
-                    await api.postMessage({
-                      projectId: snapshot.project.id,
-                      toAgentId: noteToAgent || null,
-                      kind: 'note',
-                      summary: noteText.trim(),
-                      wakeTarget: Boolean(noteToAgent && noteWake),
-                    });
-                    setNoteText('');
-                  })
-                }
-              >
-                贴上便签
-              </button>
+
+              {(workGroups.length > 0) && (
+                <div className="flow-connector">↓ 方案与任务</div>
+              )}
+
+              {/* Frozen Plan, Tasks & Job Watcher */}
+              {workGroups.map(proposal => (
+                  <ExecutionGroup key={proposal?.id ?? 'standalone'} proposal={proposal} snapshot={snapshot}
+                    tasks={activeTasks.filter(t => t.proposalId === (proposal?.id ?? null))}
+                    jobs={activeJobs.filter(j => taskById.get(j.taskId)?.proposalId === (proposal?.id ?? null))}
+                    erasingIds={erasingIds} runAction={runAction} eraseWithFade={eraseWithFade} setNotice={setNotice} />
+              ))}
             </div>
-          </section>
+
+            {/* RIGHT MARGIN COLUMN: FINDINGS, EVIDENCE & QUICK NOTES */}
+            <aside className="board-margin">
+              <div className="section-head">
+                <h2>板书便签与实验结论</h2>
+                <span className="section-count">{activeNotes.length} 条</span>
+              </div>
+
+              {activeNotes.length === 0 ? (
+                <div className="empty-hint">
+                  右侧板边暂无便签。你可以写下想法、请 Reviewer 审阅，或通过本地 MCP 从原生对话贴上研究结论。
+                </div>
+              ) : (
+                <div className="entry-list">
+                  {activeNotes.map((m) => {
+                    const isNeg = m.outcome === 'negative' || m.outcome === 'inconclusive';
+                    const isErr = m.outcome === 'error';
+                    return (
+                      <article
+                        key={m.id}
+                        className={`note-entry ${isNeg ? 'negative' : isErr ? 'error' : ''} ${
+                          erasingIds[m.id] ? 'erasing' : ''
+                        }`}
+                      >
+                        <div className="entry-head">
+                          <span className="entry-meta">
+                            {displayActor(m.fromAgentId)}
+                            {m.toAgentId ? ` → ${displayActor(m.toAgentId)}` : ''} · {shortTime(m.createdAt)}
+                          </span>
+                          <div className="row-actions">
+                            {m.outcome && (
+                              <span
+                                className={`status-label ${
+                                  isNeg ? 'lavender' : isErr ? 'coral' : 'mint'
+                                }`}
+                              >
+                                {m.outcome === 'negative' ? '有效负结果' : m.outcome}
+                              </span>
+                            )}
+                            <button
+                              className="btn-link"
+                              title="擦掉这条便签"
+                              onClick={() =>
+                                eraseWithFade(m.id, () => api.resolveMessage(m.id, true))
+                              }
+                            >
+                              擦掉
+                            </button>
+                          </div>
+                        </div>
+                        <div className="note-summary">{m.summary}</div>
+                        {m.body && <div className="entry-prose">{m.body}</div>}
+                        {m.artifactPaths.length > 0 && (
+                          <div className="row-actions">
+                            {m.artifactPaths.map((p) => (
+                              <button
+                                key={p}
+                                className="artifact-btn"
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(p);
+                                  setNotice(`已复制路径: ${p}`);
+                                }}
+                              >
+                                {p}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="quick-note-form">
+                <input
+                  type="text"
+                  value={noteText}
+                  onChange={(e) => setNoteText(e.target.value)}
+                  placeholder="顺手留一句板书批注或给 Agent 传话"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && noteText.trim()) {
+                      void runAction(async () => {
+                        await api.postMessage({
+                          projectId: snapshot.project.id,
+                          toAgentId: noteToAgent || null,
+                          kind: 'note',
+                          summary: noteText.trim(),
+                          wakeTarget: Boolean(noteToAgent && noteWake),
+                        });
+                        setNoteText('');
+                      });
+                    }
+                  }}
+                />
+                <div className="row-actions">
+                  <select value={noteToAgent} onChange={(e) => setNoteToAgent(e.target.value)}>
+                    <option value="">全体可见</option>
+                    {snapshot.agents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        @{a.name}
+                      </option>
+                    ))}
+                  </select>
+                  {noteToAgent && (
+                    <label className="row-actions" style={{ fontSize: 'var(--text-sm)', color: 'var(--chalk-muted)' }}>
+                      <input
+                        type="checkbox"
+                        checked={noteWake}
+                        onChange={(e) => setNoteWake(e.target.checked)}
+                      />
+                      <span>立即唤醒</span>
+                    </label>
+                  )}
+                  <button
+                    className="btn-primary-mint"
+                    style={{ marginLeft: 'auto' }}
+                    disabled={!noteText.trim()}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await api.postMessage({
+                          projectId: snapshot.project.id,
+                          toAgentId: noteToAgent || null,
+                          kind: 'note',
+                          summary: noteText.trim(),
+                          wakeTarget: Boolean(noteToAgent && noteWake),
+                        });
+                        setNoteText('');
+                      })
+                    }
+                  >
+                    贴上便签
+                  </button>
+                </div>
+              </div>
+            </aside>
+          </div>
         </main>
       )}
 
@@ -985,32 +865,40 @@ export default function App() {
             setIsCreatingAgent(false);
           }}
         >
-          <div className="drawer" onClick={(e) => e.stopPropagation()}>
-            <div className="card-top">
-              <h3 style={{ margin: 0 }}>
+          <div
+            className="drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label={isCreatingAgent ? '新增协作 Agent' : drawerAgent?.name}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="entry-head">
+              <h2 className="entry-title" style={{ margin: 0 }}>
                 {isCreatingAgent ? '新增协作 Agent' : drawerAgent?.name}
-              </h3>
+              </h2>
               <button
-                className="small ghost"
+                className="btn-link"
                 onClick={() => {
                   setDrawerAgent(null);
                   setIsCreatingAgent(false);
                 }}
               >
-                ✕
+                关闭
               </button>
             </div>
 
             {drawerAgent && (
               <>
-                <div className="mono-muted">
-                  状态: {drawerAgent.status} · 模型: {drawerAgent.model || 'CLI 默认'} · 思考: {drawerAgent.reasoningEffort || '默认'} · Session: {drawerAgent.nativeSessionId ?? '尚未建立'}
+                <div className="entry-meta">
+                  状态: {drawerAgent.status} · 模型: {drawerAgent.model || 'CLI 默认'} · 思考:{' '}
+                  {drawerAgent.reasoningEffort || '默认'} · Session:{' '}
+                  {drawerAgent.nativeSessionId ?? '尚未建立'}
                 </div>
                 {drawerAgent.lastError && (
-                  <div className="chalk-chip red">{drawerAgent.lastError}</div>
+                  <div className="status-label coral">{drawerAgent.lastError}</div>
                 )}
 
-                <div className="chalk-card">
+                <div className="drawer-section">
                   <strong>手动唤醒</strong>
                   <textarea
                     rows={3}
@@ -1019,7 +907,7 @@ export default function App() {
                   />
                   <div className="row-actions">
                     <button
-                      className="small chalk-mint"
+                      className="btn-primary-mint"
                       onClick={() =>
                         void runAction(async () => {
                           await api.wakeAgent(drawerAgent.id, wakePrompt);
@@ -1031,10 +919,10 @@ export default function App() {
                     </button>
                     {drawerAgent.status === 'running' && (
                       <button
-                        className="small chalk-danger"
+                        className="btn-danger-link"
                         onClick={() => void runAction(() => api.abortAgent(drawerAgent.id))}
                       >
-                        中止当前运行
+                        中止运行
                       </button>
                     )}
                   </div>
@@ -1042,15 +930,19 @@ export default function App() {
               </>
             )}
 
-            <div className="chalk-card">
+            <div className="drawer-section">
               <strong>{isCreatingAgent ? '参数配置' : '修改配置'}</strong>
-              <input
-                placeholder="显示名称"
-                value={agentForm.name}
-                onChange={(e) => setAgentForm({ ...agentForm, name: e.target.value })}
-              />
+              <label className="drawer-field">
+                <span className="drawer-field-label">显示名称</span>
+                <input
+                  placeholder="显示名称"
+                  value={agentForm.name}
+                  onChange={(e) => setAgentForm({ ...agentForm, name: e.target.value })}
+                />
+              </label>
               <div className="row-actions">
                 <select
+                  aria-label="角色"
                   value={agentForm.role}
                   onChange={(e) => setAgentForm({ ...agentForm, role: e.target.value })}
                 >
@@ -1059,6 +951,7 @@ export default function App() {
                   <option value="supervisor">supervisor</option>
                 </select>
                 <select
+                  aria-label="Harness"
                   value={agentForm.harness}
                   onChange={(e) =>
                     setAgentForm({
@@ -1074,27 +967,36 @@ export default function App() {
                 </select>
               </div>
               <div className="row-actions">
-                <input
-                  style={{ flex: 1 }}
-                  list={agentForm.harness === 'codex' ? 'codex-models' : 'droid-models'}
-                  placeholder={agentForm.harness === 'codex' ? 'Model（留空走默认 gpt-6.2-sol）' : 'Model（留空走 CLI 默认）'}
-                  value={agentForm.model}
-                  onChange={(e) => setAgentForm({ ...agentForm, model: e.target.value })}
-                />
-                <select
-                  aria-label="思考强度"
-                  value={agentForm.reasoningEffort}
-                  onChange={(e) => setAgentForm({ ...agentForm, reasoningEffort: e.target.value })}
-                >
-                  <option value="">思考：CLI 默认</option>
-                  <option value="off">思考：off</option>
-                  <option value="minimal">思考：minimal</option>
-                  <option value="low">思考：low</option>
-                  <option value="medium">思考：medium</option>
-                  <option value="high">思考：high</option>
-                  <option value="xhigh">思考：xhigh</option>
-                  <option value="max">思考：max</option>
-                </select>
+                <label className="drawer-field" style={{ flex: 1 }}>
+                  <span className="drawer-field-label">模型</span>
+                  <input
+                    list={agentForm.harness === 'codex' ? 'codex-models' : 'droid-models'}
+                    placeholder={
+                      agentForm.harness === 'codex'
+                        ? '留空走默认 gpt-6.2-sol'
+                        : '留空走 CLI 默认'
+                    }
+                    value={agentForm.model}
+                    onChange={(e) => setAgentForm({ ...agentForm, model: e.target.value })}
+                  />
+                </label>
+                <label className="drawer-field">
+                  <span className="drawer-field-label">思考强度</span>
+                  <select
+                    aria-label="思考强度"
+                    value={agentForm.reasoningEffort}
+                    onChange={(e) => setAgentForm({ ...agentForm, reasoningEffort: e.target.value })}
+                  >
+                    <option value="">CLI 默认</option>
+                    <option value="off">off</option>
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="max">max</option>
+                  </select>
+                </label>
               </div>
               <datalist id="droid-models">
                 <option value="claude-opus-5-5" />
@@ -1109,20 +1011,26 @@ export default function App() {
                 <option value="gpt-6-astra" />
                 <option value="gpt-6.2-astra" />
               </datalist>
-              <input
-                placeholder="权限策略（medium / approve-for-me）"
-                value={agentForm.permissionMode}
-                onChange={(e) => setAgentForm({ ...agentForm, permissionMode: e.target.value })}
-              />
-              <textarea
-                rows={3}
-                placeholder="System Prompt"
-                value={agentForm.systemPrompt}
-                onChange={(e) => setAgentForm({ ...agentForm, systemPrompt: e.target.value })}
-              />
+              <label className="drawer-field">
+                <span className="drawer-field-label">权限策略</span>
+                <input
+                  placeholder="medium / approve-for-me"
+                  value={agentForm.permissionMode}
+                  onChange={(e) => setAgentForm({ ...agentForm, permissionMode: e.target.value })}
+                />
+              </label>
+              <label className="drawer-field">
+                <span className="drawer-field-label">System Prompt</span>
+                <textarea
+                  rows={3}
+                  placeholder="System Prompt"
+                  value={agentForm.systemPrompt}
+                  onChange={(e) => setAgentForm({ ...agentForm, systemPrompt: e.target.value })}
+                />
+              </label>
               <div className="row-actions">
                 <button
-                  className="small chalk-primary"
+                  className="btn-primary-mint"
                   onClick={() =>
                     void runAction(async () => {
                       if (isCreatingAgent && snapshot) {
@@ -1139,7 +1047,7 @@ export default function App() {
                 </button>
                 {drawerAgent?.nativeSessionId && (
                   <button
-                    className="small chalk-danger"
+                    className="btn-danger-link"
                     onClick={() =>
                       void runAction(async () => {
                         await api.updateAgent(drawerAgent.id, { nativeSessionId: null });
@@ -1154,7 +1062,7 @@ export default function App() {
             </div>
 
             {agentRawLog !== null && (
-              <div className="chalk-card">
+              <div className="drawer-section">
                 <strong>最近一次 Turn 原始日志</strong>
                 <div className="log-tail">{agentRawLog}</div>
               </div>
@@ -1166,74 +1074,82 @@ export default function App() {
       {/* SLIDE-OVER HISTORY / ERASER DRAWER */}
       {showHistoryDrawer && snapshot && (
         <div className="drawer-backdrop" onClick={() => setShowHistoryDrawer(false)}>
-          <div className="drawer" onClick={(e) => e.stopPropagation()}>
-            <div className="card-top">
-              <h3 style={{ margin: 0 }}>已擦除内容与审计历史</h3>
-              <button className="small ghost" onClick={() => setShowHistoryDrawer(false)}>
-                ✕
+          <div
+            className="drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="已擦除内容与审计历史"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="entry-head">
+              <h2 className="entry-title" style={{ margin: 0 }}>
+                已擦除内容与审计历史
+              </h2>
+              <button className="btn-link" onClick={() => setShowHistoryDrawer(false)}>
+                关闭
               </button>
             </div>
 
-            <div className="section-label">
-              <span>已归档 / 已取代 / 已拒绝方案</span>
-            </div>
-            {snapshot.proposals
-              .filter((p) => ['completed', 'superseded', 'rejected'].includes(p.status))
-              .map((p) => (
-                <div className="chalk-card" key={p.id}>
-                  <div className="card-top">
-                    <strong>
-                      {p.title} (v{p.version})
-                    </strong>
-                    <span className="chalk-chip">{p.status}</span>
+            <div className="drawer-section">
+              <strong>已归档 / 已取代 / 已拒绝方案</strong>
+              {snapshot.proposals
+                .filter((p) => ['completed', 'superseded', 'rejected'].includes(p.status))
+                .map((p) => (
+                  <div className="task-row" key={p.id}>
+                    <div className="entry-head">
+                      <strong>
+                        {p.title} (v{p.version})
+                      </strong>
+                      <span className="status-label muted">{p.status}</span>
+                    </div>
+                    <div className="entry-prose">{p.body}</div>
                   </div>
-                  <div className="chalk-body">{p.body}</div>
+                ))}
+            </div>
+
+            <div className="drawer-section">
+              <strong>已完成任务</strong>
+              {snapshot.tasks
+                .filter((t) => t.status === 'done')
+                .map((t) => (
+                  <div className="task-row" key={t.id}>
+                    <div className="entry-head">
+                      <strong>{t.title}</strong>
+                      {t.outcome && <span className="status-label muted">{t.outcome}</span>}
+                    </div>
+                    {t.summary && <div className="entry-prose">{t.summary}</div>}
+                  </div>
+                ))}
+            </div>
+
+            <div className="drawer-section">
+              <strong>已擦除便签（可贴回黑板）</strong>
+              {snapshot.messages
+                .filter((m) => m.resolved)
+                .map((m) => (
+                  <div className="task-row" key={m.id}>
+                    <div className="entry-head">
+                      <span className="entry-meta">{displayActor(m.fromAgentId)}</span>
+                      <button
+                        className="btn-link"
+                        onClick={() => void runAction(() => api.resolveMessage(m.id, false))}
+                      >
+                        贴回黑板
+                      </button>
+                    </div>
+                    <div>{m.summary}</div>
+                  </div>
+                ))}
+            </div>
+
+            <div className="drawer-section">
+              <strong>事件审计轨迹 ({snapshot.events.length})</strong>
+              {snapshot.events.slice(0, 30).map((ev) => (
+                <div className="entry-meta" key={ev.id}>
+                  {shortTime(ev.createdAt)} · {ev.type} ({ev.actor})
                 </div>
               ))}
-
-            <div className="section-label">
-              <span>已完成任务</span>
             </div>
-            {snapshot.tasks
-              .filter((t) => t.status === 'done')
-              .map((t) => (
-                <div className="task-row" key={t.id}>
-                  <div className="card-top">
-                    <strong>{t.title}</strong>
-                    {t.outcome && <span className="chalk-chip">{t.outcome}</span>}
-                  </div>
-                  {t.summary && <div className="chalk-body">{t.summary}</div>}
-                </div>
-              ))}
-
-            <div className="section-label">
-              <span>已擦除便签（可贴回黑板）</span>
-            </div>
-            {snapshot.messages
-              .filter((m) => m.resolved)
-              .map((m) => (
-                <div className="chalk-card" key={m.id}>
-                  <div className="card-top">
-                    <span className="mono-muted">{m.fromAgentId}</span>
-                    <button
-                      className="small ghost"
-                      onClick={() => void runAction(() => api.resolveMessage(m.id, false))}
-                    >
-                      贴回黑板
-                    </button>
-                  </div>
-                  <div>{m.summary}</div>
-                </div>
-              ))}
-
-            <div className="section-label">
-              <span>事件审计轨迹 ({snapshot.events.length})</span>
-            </div>
-            {snapshot.events.slice(0, 30).map((ev) => (
-              <div className="mono-muted" key={ev.id}>
-                {shortTime(ev.createdAt)} · {ev.type} ({ev.actor})
-              </div>
-            ))}
           </div>
         </div>
       )}
@@ -1241,15 +1157,23 @@ export default function App() {
       {/* NEW PROJECT MODAL */}
       {showNewProject && (
         <div className="modal-backdrop" onClick={() => setShowNewProject(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ margin: 0 }}>新建科研黑板项目</h3>
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="新建科研黑板项目"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="entry-title" style={{ margin: 0 }}>
+              新建科研黑板项目
+            </h2>
             <input
               placeholder="项目名称（例如：SciEvoBench）"
               value={newProjName}
               onChange={(e) => setNewProjName(e.target.value)}
             />
             <input
-              placeholder="科研目录绝对路径（例如：/Users/yui/Dev/vibecoding/SciEvoBench）"
+              placeholder="科研目录绝对路径（例如：/path/to/SciEvoBench）"
               value={newProjDir}
               onChange={(e) => setNewProjDir(e.target.value)}
             />
@@ -1261,7 +1185,7 @@ export default function App() {
             />
             <div className="row-actions">
               <button
-                className="chalk-mint"
+                className="btn-primary-mint"
                 onClick={() =>
                   void runAction(async () => {
                     const res = await api.createProject({
@@ -1269,7 +1193,7 @@ export default function App() {
                       goal: newProjGoal,
                       workspaceDir: newProjDir,
                     });
-                    setActiveProjectId(res.project.id);
+                    selectProject(res.project.id);
                     setShowNewProject(false);
                     setNewProjName('');
                     setNewProjDir('');
@@ -1279,7 +1203,7 @@ export default function App() {
               >
                 创建
               </button>
-              <button className="ghost" onClick={() => setShowNewProject(false)}>
+              <button className="btn-link" onClick={() => setShowNewProject(false)}>
                 取消
               </button>
             </div>
@@ -1287,5 +1211,232 @@ export default function App() {
         </div>
       )}
     </div>
+  );
+}
+
+function ExecutionGroup({ proposal, snapshot, tasks, jobs, erasingIds, runAction, eraseWithFade, setNotice }: {
+  proposal: Proposal | null;
+  snapshot: ProjectSnapshot;
+  tasks: ProjectSnapshot['tasks'];
+  jobs: ProjectSnapshot['jobs'];
+  erasingIds: Record<string, boolean>;
+  runAction: (action: () => Promise<unknown>) => Promise<void>;
+  eraseWithFade: (id: string, action: () => Promise<unknown>) => void;
+  setNotice: (text: string) => void;
+}) {
+  // Add task inline inside frozen section
+  const [showAddTask, setShowAddTask] = useState(false);
+  const [newTaskTitle, setNewTaskTitle] = useState('');
+
+  // Expand frozen proposal body
+  const [expandFrozenBody, setExpandFrozenBody] = useState(false);
+
+  return (
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div className="section-head">
+        <h2>{proposal ? proposal.title : '独立任务'}</h2>
+        {(!proposal || proposal.status === 'frozen') && (
+          <button className="btn-link" onClick={() => setShowAddTask(v => !v)}>
+            {showAddTask ? '收起' : '+ 加任务'}
+          </button>
+        )}
+      </div>
+
+      {showAddTask && (
+        <div className="row-actions">
+          <input
+            style={{ flex: 1 }}
+            placeholder="添加一项待执行任务"
+            value={newTaskTitle}
+            onChange={(e) => setNewTaskTitle(e.target.value)}
+          />
+          <button
+            className="btn-primary-mint"
+            onClick={() => {
+              if (!newTaskTitle.trim()) return;
+              const exec = snapshot.agents.find((a) => a.role === 'executor');
+              void runAction(async () => {
+                await api.createTask({
+                  projectId: snapshot.project.id,
+                  proposalId: proposal?.id ?? null,
+                  title: newTaskTitle.trim(),
+                  assigneeAgentId: proposal?.executorAgentId ?? exec?.id ?? null,
+                  status: 'ready',
+                });
+                setNewTaskTitle('');
+                setShowAddTask(false);
+              });
+            }}
+          >
+            添加
+          </button>
+        </div>
+      )}
+
+      {proposal?.status === 'frozen' && (
+        <article
+          className={`frozen-sheet ${
+            erasingIds[proposal.id] ? 'erasing' : ''
+          }`}
+        >
+          <div className="entry-head">
+            <h3 className="entry-title">
+              冻结方案
+            </h3>
+            <span className="status-label mint">
+              已冻结 · v{proposal.version}
+            </span>
+          </div>
+          {(expandFrozenBody || proposal.body.length <= 240) && (
+            <div className="entry-prose">{proposal.body}</div>
+          )}
+          {(proposal.acceptanceCriteria || proposal.scopeBounds) && (
+            <div className="entry-meta">
+              {proposal.acceptanceCriteria
+                ? `完成标准: ${proposal.acceptanceCriteria}`
+                : ''}
+              {proposal.acceptanceCriteria && proposal.scopeBounds
+                ? ' · '
+                : ''}
+              {proposal.scopeBounds
+                ? `授权边界: ${proposal.scopeBounds}`
+                : ''}
+            </div>
+          )}
+          <div className="row-actions">
+            <button
+              className="btn-primary-mint"
+              onClick={() =>
+                eraseWithFade(proposal.id, () =>
+                  api.completeProposal(proposal.id)
+                )
+              }
+            >
+              完成并擦离黑板
+            </button>
+            {proposal.body.length > 240 && (
+              <button
+                className="btn-link"
+                onClick={() => setExpandFrozenBody((v) => !v)}
+              >
+                {expandFrozenBody ? '收起正文' : '展开正文'}
+              </button>
+            )}
+          </div>
+        </article>
+      )}
+
+      {tasks.length > 0 && (
+        <div className="entry-list">
+          {tasks.map((t) => (
+            <div
+              key={t.id}
+              className={`task-row ${erasingIds[t.id] ? 'erasing' : ''}`}
+            >
+              <div className="entry-head">
+                <span className="task-title">{t.title}</span>
+                <div className="row-actions">
+                  {t.outcome && (
+                    <span
+                      className={`status-label ${
+                        t.outcome === 'negative' || t.outcome === 'inconclusive'
+                          ? 'lavender'
+                          : t.outcome === 'error'
+                            ? 'coral'
+                            : 'mint'
+                      }`}
+                    >
+                      {t.outcome === 'negative' ? '有效负结果' : t.outcome}
+                    </span>
+                  )}
+                  <span
+                    className={`status-label ${
+                      t.status === 'running' || t.status === 'watching_job'
+                        ? 'mint'
+                        : t.status === 'awaiting_review'
+                          ? 'amber'
+                          : t.status === 'failed' || t.status === 'blocked'
+                            ? 'coral'
+                            : 'muted'
+                    }`}
+                  >
+                    {humanStatusLabel(t.status)}
+                  </span>
+                </div>
+              </div>
+
+              {t.summary && <div className="entry-prose">{t.summary}</div>}
+              {t.artifactPaths.length > 0 && (
+                <div className="row-actions">
+                  {t.artifactPaths.map((p) => (
+                    <button
+                      key={p}
+                      className="artifact-btn"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(p);
+                        setNotice(`已复制路径: ${p}`);
+                      }}
+                    >
+                      {p}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="row-actions">
+                <button
+                  className="btn-link"
+                  style={{ color: 'var(--chalk-mint)' }}
+                  disabled={Boolean(proposal && proposal.status !== 'frozen') ||
+                    t.dependsOn.some(id => !snapshot.tasks.some(d => d.id === id && d.status === 'done'))}
+                  onClick={() => void runAction(() => api.wakeTask(t.id))}
+                >
+                  唤醒执行
+                </button>
+                <button
+                  className="btn-link"
+                  style={{ marginLeft: 'auto' }}
+                  onClick={() =>
+                    eraseWithFade(t.id, () =>
+                      api.updateTask(t.id, {
+                        status: 'done',
+                        summary: t.summary ?? '已完成并擦除',
+                      })
+                    )
+                  }
+                >
+                  完成并擦掉
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {jobs.map((j) => (
+        <div className="watcher-block" key={j.id}>
+          <div className="entry-head">
+            <span className="entry-meta path-text">
+              Watcher · PID {j.pid ?? 'n/a'} · {j.logPath}
+            </span>
+            <span
+              className={`status-label ${
+                j.status === 'running'
+                  ? 'mint'
+                  : j.status === 'failed'
+                    ? 'coral'
+                    : 'amber'
+              }`}
+            >
+              {j.status}
+            </span>
+          </div>
+          {j.matchedError && (
+            <div className="status-label coral">{j.matchedError}</div>
+          )}
+          {j.lastLogTail && <div className="log-tail">{j.lastLogTail.slice(-900)}</div>}
+        </div>
+      ))}
+    </section>
   );
 }

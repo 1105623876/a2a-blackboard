@@ -162,6 +162,7 @@ export interface Job {
   projectId: string;
   taskId: string;
   registeredByAgentId: string;
+  originHopCount: number;
   pid: number | null;
   command: string | null;
   logPath: string;

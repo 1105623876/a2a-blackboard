@@ -104,10 +104,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ resolved }),
     }),
-  resolveHumanRequest: (id: string, resolution: string) =>
+  resolveHumanRequest: (id: string, resolution: string, resume = true) =>
     request(`/api/human-requests/${encodeURIComponent(id)}/resolve`, {
       method: 'POST',
-      body: JSON.stringify({ resolution }),
+      body: JSON.stringify({ resolution, resume }),
     }),
   getRunLog: (runId: string) =>
     request<{ run: RunRecord; content: string }>(`/api/runs/${encodeURIComponent(runId)}/log`),

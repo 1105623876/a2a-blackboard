@@ -11,7 +11,8 @@
     "build:web": "vite build",
     "start": "node dist/server/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "test:web": "pnpm run build && node --test tests/web-regressions.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",

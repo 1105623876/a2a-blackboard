@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
+import type { WakeRequest } from './router.js';
 import type {
   AgentConfig,
   AgentStatus,
@@ -75,6 +76,7 @@ function parseJsonObject(raw: unknown): Record<string, unknown> {
 }
 
 export class BlackboardDB {
+  private runtimeLock?: DatabaseSync;
   public readonly homeDir: string;
   public readonly logsDir: string;
   public readonly mirrorsDir: string;
@@ -95,8 +97,34 @@ export class BlackboardDB {
     this.migrate();
   }
 
+  // SQLite releases this exclusive lock even if the server process crashes.
+  acquireRuntimeLock(): void {
+    const lock = new DatabaseSync(path.join(this.homeDir, 'runtime.lock'));
+    try {
+      lock.exec('BEGIN EXCLUSIVE');
+      this.runtimeLock = lock;
+    } catch (err) {
+      lock.close();
+      throw new Error('此黑板数据目录已有服务运行，无法同时接管队列。', { cause: err });
+    }
+  }
+
+  transaction<T>(operation: () => T): T {
+    if (this.db.isTransaction) return operation();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = operation();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   close(): void {
     this.db.close();
+    this.runtimeLock?.close();
   }
 
   private migrate(): void {
@@ -215,6 +243,7 @@ export class BlackboardDB {
         log_path TEXT NOT NULL,
         done_marker TEXT,
         error_patterns_json TEXT NOT NULL DEFAULT '[]',
+        origin_hop_count INTEGER NOT NULL DEFAULT 1,
         check_interval_sec INTEGER NOT NULL DEFAULT 15,
         report_interval_sec INTEGER NOT NULL DEFAULT 600,
         max_runtime_sec INTEGER NOT NULL DEFAULT 86400,
@@ -226,6 +255,11 @@ export class BlackboardDB {
         last_checked_at TEXT,
         started_at TEXT NOT NULL,
         ended_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_wakes (
+        id TEXT PRIMARY KEY,
+        request_json TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS runs (
@@ -272,6 +306,10 @@ export class BlackboardDB {
       );
     `);
 
+    const jobCols = this.db.prepare('PRAGMA table_info(jobs)').all();
+    if (!jobCols.some(c => c.name === 'origin_hop_count')) {
+      this.db.exec('ALTER TABLE jobs ADD COLUMN origin_hop_count INTEGER NOT NULL DEFAULT 1');
+    }
     const agentCols = this.db.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>;
     if (!agentCols.some((c) => c.name === 'reasoning_effort')) {
       this.db.exec("ALTER TABLE agents ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''");
@@ -439,6 +477,7 @@ export class BlackboardDB {
       projectId: String(row.project_id),
       taskId: String(row.task_id),
       registeredByAgentId: String(row.registered_by_agent_id),
+      originHopCount: Number(row.origin_hop_count),
       pid: row.pid !== null && row.pid !== undefined ? Number(row.pid) : null,
       command: row.command ? String(row.command) : null,
       logPath: String(row.log_path),
@@ -927,6 +966,11 @@ export class BlackboardDB {
     return this.getTask(id)!;
   }
 
+  moveOpenTasks(previousId: string, approvedId: string): void {
+    this.db.prepare("UPDATE tasks SET proposal_id = ?, updated_at = ? WHERE proposal_id = ? AND status != 'done'")
+      .run(approvedId, nowIso(), previousId);
+  }
+
   updateTaskRaw(
     id: string,
     patch: Partial<{
@@ -1053,6 +1097,7 @@ export class BlackboardDB {
     projectId: string;
     taskId: string;
     registeredByAgentId: string;
+    originHopCount?: number;
     pid?: number | null;
     command?: string | null;
     logPath: string;
@@ -1077,8 +1122,8 @@ export class BlackboardDB {
           id, project_id, task_id, registered_by_agent_id, pid, command, log_path,
           done_marker, error_patterns_json, check_interval_sec, report_interval_sec,
           max_runtime_sec, status, matched_error, last_log_tail, last_log_offset,
-          last_reported_at, last_checked_at, started_at, ended_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, '', 0, ?, NULL, ?, NULL)`
+          last_reported_at, last_checked_at, started_at, ended_at, origin_hop_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, '', 0, ?, NULL, ?, NULL, ?)`
       )
       .run(
         id,
@@ -1098,7 +1143,8 @@ export class BlackboardDB {
         input.reportIntervalSec ?? 600,
         input.maxRuntimeSec ?? 86400,
         ts,
-        ts
+        ts,
+        input.originHopCount ?? 1
       );
     return this.getJob(id)!;
   }
@@ -1135,6 +1181,44 @@ export class BlackboardDB {
         id
       );
     return this.getJob(id);
+  }
+
+  queueWake(request: WakeRequest): string {
+    const id = newId('wake');
+    this.db.prepare('INSERT INTO pending_wakes (id, request_json) VALUES (?, ?)').run(id, JSON.stringify(request));
+    return id;
+  }
+
+  listQueuedWakes(): { id: string; request: WakeRequest }[] {
+    return this.db.prepare('SELECT id, request_json FROM pending_wakes ORDER BY rowid').all()
+      .map(row => ({ id: String(row.id), request: JSON.parse(String(row.request_json)) as WakeRequest }));
+  }
+
+  dequeueWake(id: string): boolean {
+    return this.db.prepare('DELETE FROM pending_wakes WHERE id = ?').run(id).changes === 1;
+  }
+
+  recoverInterruptedRuns(): void {
+    const reason = '黑板服务中断，无法确认上一轮的执行结果。请核对产物和日志。';
+    this.transaction(() => {
+      // Older boards left unfinished work linked to superseded versions.
+      const revisions = this.db.prepare(`SELECT old.id AS previous, next.id AS approved FROM proposals old
+        JOIN proposals next ON next.parent_proposal_id = old.id AND next.version = old.version + 1
+        WHERE old.status = 'superseded' AND next.status IN ('superseded', 'frozen')
+        AND (SELECT count(*) FROM proposals sibling WHERE sibling.parent_proposal_id = old.id) = 1
+        ORDER BY next.version`).all();
+      for (const row of revisions) this.moveOpenTasks(String(row.previous), String(row.approved));
+      this.db.prepare(`UPDATE tasks SET status = 'blocked', updated_at = ?
+        WHERE status = 'running' AND EXISTS (
+          SELECT 1 FROM runs WHERE runs.status = 'running' AND runs.project_id = tasks.project_id
+          AND runs.agent_id = tasks.assignee_agent_id
+        ) AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.task_id = tasks.id AND jobs.status = 'running')`)
+        .run(nowIso());
+      this.db.prepare("UPDATE runs SET status = 'aborted', error = ?, ended_at = ? WHERE status = 'running'")
+        .run(reason, nowIso());
+      this.db.prepare("UPDATE agents SET status = 'error', last_error = ?, updated_at = ? WHERE status = 'running'")
+        .run(reason, nowIso());
+    });
   }
 
   // ---- Runs ----
@@ -1257,15 +1341,17 @@ export class BlackboardDB {
     return this.mapHumanRequest(row);
   }
 
+  getHumanRequest(id: string): HumanRequest | null {
+    const row = this.db.prepare('SELECT * FROM human_requests WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapHumanRequest(row) : null;
+  }
+
   resolveHumanRequest(id: string, resolution: string): HumanRequest | null {
     const ts = nowIso();
     this.db
-      .prepare(`UPDATE human_requests SET status = 'resolved', resolution = ?, resolved_at = ? WHERE id = ?`)
+      .prepare(`UPDATE human_requests SET status = 'resolved', resolution = ?, resolved_at = ? WHERE id = ? AND status = 'open'`)
       .run(resolution, ts, id);
-    const row = this.db.prepare('SELECT * FROM human_requests WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapHumanRequest(row) : null;
+    return this.getHumanRequest(id);
   }
 
   // ---- Events ----

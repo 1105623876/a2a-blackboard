@@ -98,7 +98,10 @@ pnpm dev:web    # 启动 Vite 前端热更新（http://127.0.0.1:5173）
 pnpm typecheck  # TypeScript 类型检查
 pnpm build      # 编译服务端与前端静态资源到 dist/
 pnpm test       # 使用 MockDriver 运行零 Token 自动化测试套件
+pnpm test:web   # 构建后用 Playwright + Chromium 验证 Mock 黑板界面
 ```
+
+浏览器回归使用已有的 Playwright 和 Chromium。使用独立安装的运行时时，可用 `PLAYWRIGHT_MODULE` 指向 Playwright 模块入口，用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指向浏览器可执行文件。
 
 ---
 

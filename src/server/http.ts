@@ -14,6 +14,8 @@ import {
   freezeProposal,
   rejectProposal,
   requestProposalReview,
+  requireTaskInputs,
+  taskInputsReady,
   resolveAmendment,
   returnProposalToDraft,
   updateTaskState,
@@ -366,18 +368,21 @@ export async function startBlackboardHttpServer(opts: {
           return;
         }
         if (action === 'freeze') {
-          const resFreeze = freezeProposal(db, {
-            proposalId: propId,
-            humanActor: 'human',
-            executorAgentId:
-              typeof body.executorAgentId === 'string' ? body.executorAgentId : undefined,
-            autoCreateDefaultTask: body.autoCreateDefaultTask !== false,
+          const resFreeze = db.transaction(() => {
+            const frozen = freezeProposal(db, {
+              proposalId: propId,
+              humanActor: 'human',
+              executorAgentId:
+                typeof body.executorAgentId === 'string' ? body.executorAgentId : undefined,
+              autoCreateDefaultTask: body.autoCreateDefaultTask !== false,
+            });
+            if (body.wakeExecutor !== false) {
+              getEngine().handleProposalFrozen(frozen.proposal);
+            } else {
+              getEngine().invalidate(frozen.proposal.projectId);
+            }
+            return frozen;
           });
-          if (body.wakeExecutor !== false) {
-            getEngine().handleProposalFrozen(resFreeze.proposal, resFreeze.unlockedTasks);
-          } else {
-            getEngine().invalidate(resFreeze.proposal.projectId);
-          }
           sendJson(res, 200, resFreeze);
           return;
         }
@@ -405,12 +410,12 @@ export async function startBlackboardHttpServer(opts: {
       const amdMatch = pathname.match(/^\/api\/amendments\/([^/]+)\/resolve$/);
       if (amdMatch && method === 'POST') {
         const body = await readJsonBody(req);
-        const result = resolveAmendment(db, {
+        const result = db.transaction(() => resolveAmendment(db, {
           amendmentId: amdMatch[1],
           approve: Boolean(body.approve),
           resolutionNote: typeof body.resolutionNote === 'string' ? body.resolutionNote : undefined,
           humanActor: 'human',
-        });
+        }));
         getEngine().invalidate(result.amendment.projectId);
         sendJson(res, 200, result);
         return;
@@ -425,17 +430,23 @@ export async function startBlackboardHttpServer(opts: {
           sendJson(res, 400, { error: 'projectId and title are required' });
           return;
         }
+        const proposalId = typeof body.proposalId === 'string' ? body.proposalId : null;
+        if (proposalId && db.getProposal(proposalId)?.projectId !== projectId) {
+          throw new BlackboardError('VALIDATION_ERROR', '任务必须与所属方案位于同一项目。');
+        }
+        const dependsOn = Array.isArray(body.dependsOn) ? body.dependsOn.map(String) : [];
+        const status = (body.status as TaskStatus) ?? 'ready';
+        const inputsReady = taskInputsReady(db, { projectId, proposalId, dependsOn });
         const task = db.insertTask({
-          projectId,
-          proposalId: typeof body.proposalId === 'string' ? body.proposalId : null,
+          projectId, proposalId,
           title,
           description: typeof body.description === 'string' ? body.description : '',
           acceptanceCriteria:
             typeof body.acceptanceCriteria === 'string' ? body.acceptanceCriteria : '',
           assigneeAgentId:
             typeof body.assigneeAgentId === 'string' ? body.assigneeAgentId : null,
-          dependsOn: Array.isArray(body.dependsOn) ? body.dependsOn.map(String) : [],
-          status: typeof body.status === 'string' ? (body.status as TaskStatus) : 'ready',
+          dependsOn,
+          status: !inputsReady && ['ready', 'running', 'watching_job'].includes(status) ? 'pending' : status,
           createdBy: 'human',
         });
         getEngine().invalidate(projectId);
@@ -448,15 +459,19 @@ export async function startBlackboardHttpServer(opts: {
         const [, taskId, action] = taskActionMatch;
         const body = await readJsonBody(req);
         if (action === 'update') {
-          const result = updateTaskState(db, {
-            taskId,
-            actor: 'human',
-            status: (body.status as TaskStatus) ?? 'done',
-            outcome: (body.outcome as TaskOutcome) ?? undefined,
-            summary: typeof body.summary === 'string' ? body.summary : undefined,
-            artifactPaths: Array.isArray(body.artifactPaths)
-              ? body.artifactPaths.map(String)
-              : undefined,
+          const result = db.transaction(() => {
+            const transition = updateTaskState(db, {
+              taskId,
+              actor: 'human',
+              status: (body.status as TaskStatus) ?? 'done',
+              outcome: (body.outcome as TaskOutcome) ?? undefined,
+              summary: typeof body.summary === 'string' ? body.summary : undefined,
+              artifactPaths: Array.isArray(body.artifactPaths)
+                ? body.artifactPaths.map(String)
+                : undefined,
+            });
+            getEngine().dispatchTasks(transition.unlockedTasks, 'task.dependencies_met', 0);
+            return transition;
           });
           getEngine().invalidate(result.task.projectId);
           sendJson(res, 200, result);
@@ -467,6 +482,7 @@ export async function startBlackboardHttpServer(opts: {
           sendJson(res, 404, { error: 'Task not found' });
           return;
         }
+        requireTaskInputs(db, task);
         const agentId =
           (typeof body.agentId === 'string' && body.agentId) ||
           task.assigneeAgentId ||
@@ -542,18 +558,39 @@ export async function startBlackboardHttpServer(opts: {
       const hreqMatch = pathname.match(/^\/api\/human-requests\/([^/]+)\/resolve$/);
       if (hreqMatch && method === 'POST') {
         const body = await readJsonBody(req);
-        const resolved = db.resolveHumanRequest(
-          hreqMatch[1],
-          String(body.resolution ?? 'resolved by human')
-        );
-        if (!resolved) {
-          sendJson(res, 404, { error: 'Human request not found' });
+        const request = db.getHumanRequest(hreqMatch[1]);
+        if (!request) throw new BlackboardError('NOT_FOUND', 'Human request not found');
+        const resolution = String(body.resolution ?? '').trim();
+        if (!resolution) throw new BlackboardError('VALIDATION_ERROR', '请输入裁决内容。');
+        if (request.status === 'resolved') {
+          if (request.resolution !== resolution) throw new BlackboardError('INVALID_TRANSITION', '此请求已有裁决。');
+          sendJson(res, 200, { humanRequest: request });
           return;
         }
-        const agent = db.getAgent(resolved.agentId);
-        if (agent && agent.status === 'waiting_human') {
-          db.updateAgent(agent.id, { status: 'sleeping' });
-        }
+        const resolved = db.transaction(() => {
+          const answer = db.resolveHumanRequest(request.id, resolution)!;
+          const agent = db.getAgent(answer.agentId);
+          if (agent?.projectId === answer.projectId) {
+            if (agent.status === 'waiting_human' && !db.listHumanRequests(answer.projectId)
+              .some(h => h.agentId === agent.id && h.status === 'open')) {
+              db.updateAgent(agent.id, { status: 'sleeping' });
+            }
+            if (body.resume ?? (resolution !== 'Handled by human')) {
+              void getEngine().wakeAgent({
+                projectId: answer.projectId, agentId: agent.id, triggerEvent: 'human.decision',
+                entityKind: 'human_request', entityId: answer.id, hopCount: 0,
+                instruction: [
+                  `人类已答复「${answer.topic}」：${resolution}`,
+                  answer.details,
+                  answer.proposalId && `关联方案：${answer.proposalId}`,
+                  answer.taskId && `关联任务：${answer.taskId}`,
+                  '请按裁决处理；最近裁决可从 bb_get_brief 的 recentDecisions 读取。',
+                ].filter(Boolean).join('\n'),
+              });
+            }
+          }
+          return answer;
+        });
         getEngine().invalidate(resolved.projectId);
         sendJson(res, 200, { humanRequest: resolved });
         return;

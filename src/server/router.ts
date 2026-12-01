@@ -7,7 +7,7 @@ import { newId, nowIso } from './db.js';
 import { syncProjectMirror } from './mirror.js';
 import type { DriverTurnRequest, HarnessDriver } from './drivers/types.js';
 import type { AgentConfig, HarnessType, Job, Project, Proposal, Task } from '../shared/types.js';
-import { updateTaskState } from './state-machine.js';
+import { taskInputsReady, updateTaskState } from './state-machine.js';
 
 export interface BroadcastMessage {
   type: 'snapshot_invalidated' | 'run_log' | 'notification';
@@ -28,6 +28,7 @@ export interface WakeRequest {
 export class BlackboardEngine {
   private readonly db: BlackboardDB;
   private readonly drivers = new Map<HarnessType, HarnessDriver>();
+  private stopping = false;
   private readonly agentQueues = new Map<string, Promise<void>>();
   private readonly activeRunIds = new Map<string, string>(); // agentId -> runId
   private readonly serverPortGetter: () => number;
@@ -93,36 +94,80 @@ export class BlackboardEngine {
     return driver.abort(runId);
   }
 
+  activeHopCount(agentId: string): number {
+    const runId = this.activeRunIds.get(agentId);
+    return runId ? this.db.getRun(runId)?.hopCount ?? 0 : 0;
+  }
+
   wakeAgent(req: WakeRequest): Promise<void> {
+    return this.scheduleWake(this.db.queueWake(req), req);
+  }
+
+  recover(): void {
+    this.db.recoverInterruptedRuns();
+    for (const { id, request } of this.db.listQueuedWakes()) {
+      void this.scheduleWake(id, request);
+    }
+  }
+
+  stop(): void {
+    this.stopping = true;
+    for (const id of this.activeRunIds.keys()) this.abortAgent(id);
+  }
+
+  private scheduleWake(queueId: string, req: WakeRequest): Promise<void> {
     const prev = this.agentQueues.get(req.agentId) ?? Promise.resolve();
     const next = prev
       .catch(() => undefined)
-      .then(() => this.executeAgentWake(req));
+      .then(() => this.executeAgentWake(queueId, req));
     this.agentQueues.set(req.agentId, next);
     return next;
   }
 
-  private async executeAgentWake(req: WakeRequest): Promise<void> {
+  private async executeAgentWake(queueId: string, req: WakeRequest): Promise<void> {
+    if (this.stopping) return;
+    const dequeue = () => this.db.dequeueWake(queueId);
     const project = this.db.getProject(req.projectId);
     const agent = this.db.getAgent(req.agentId);
-    if (!project || !agent) return;
+    if (!project || !agent || agent.projectId !== req.projectId) {
+      dequeue();
+      return;
+    }
+    if (req.triggerEvent === 'proposal.review_requested' && req.entityId &&
+        this.db.getProposal(req.entityId)?.status !== 'under_review') {
+      dequeue();
+      return;
+    }
+    if (req.entityKind === 'task' && req.entityId && req.triggerEvent !== 'task.awaiting_review') {
+      const task = this.db.getTask(req.entityId);
+      if (!task || !taskInputsReady(this.db, task) || task.status === 'done' ||
+          (req.triggerEvent !== 'human.task_wake' && task.status !== 'ready')) {
+        dequeue();
+        return;
+      }
+    }
 
     const hopCount = req.hopCount ?? 0;
     if (hopCount > project.maxAutoHops) {
-      this.db.updateAgent(agent.id, { status: 'waiting_human' });
-      this.db.insertHumanRequest({
-        projectId: project.id,
-        agentId: agent.id,
-        topic: `Auto-handoff hop limit reached (${hopCount}/${project.maxAutoHops})`,
-        details: `Trigger '${req.triggerEvent}' exceeded maxAutoHops. Please review the board and manually wake an agent if you want to continue.`,
-      });
-      this.db.recordEvent({
-        projectId: project.id,
-        type: 'router.max_hops_exceeded',
-        actor: 'router',
-        entityKind: 'agent',
-        entityId: agent.id,
-        payload: { hopCount, maxAutoHops: project.maxAutoHops, triggerEvent: req.triggerEvent },
+      this.db.transaction(() => {
+        if (!dequeue()) return;
+        this.db.updateAgent(agent.id, { status: 'waiting_human' });
+        this.db.insertHumanRequest({
+          projectId: project.id,
+          agentId: agent.id,
+          proposalId: req.entityKind === 'proposal' ? req.entityId : undefined,
+          taskId: req.entityKind === 'task' ? req.entityId : undefined,
+          topic: `Auto-handoff hop limit reached (${hopCount}/${project.maxAutoHops})`,
+          details: `自动交接已暂停（${req.triggerEvent}）。请决定是否继续原任务：${req.instruction}`,
+        });
+        this.db.recordEvent({
+          projectId: project.id,
+          type: 'router.max_hops_exceeded',
+          actor: 'router',
+          entityKind: 'agent',
+          entityId: agent.id,
+          payload: { hopCount, maxAutoHops: project.maxAutoHops, triggerEvent: req.triggerEvent },
+        });
       });
       this.notifyHuman(
         project.id,
@@ -135,6 +180,7 @@ export class BlackboardEngine {
 
     const driver = this.drivers.get(agent.harness);
     if (!driver) {
+      dequeue();
       this.db.updateAgent(agent.id, {
         status: 'error',
         lastError: `No driver registered for harness '${agent.harness}'`,
@@ -147,23 +193,28 @@ export class BlackboardEngine {
     const logPath = path.join(this.db.logsDir, `${runId}.jsonl`);
     const prompt = this.buildWakePrompt(project, agent, req);
 
-    this.db.insertRun({
-      id: runId,
-      projectId: project.id,
-      agentId: agent.id,
-      triggerEvent: req.triggerEvent,
-      promptSummary: req.instruction.slice(0, 240),
-      harness: agent.harness,
-      nativeSessionId: agent.nativeSessionId,
-      logPath,
-      hopCount,
-    });
+    const claimed = this.db.transaction(() => {
+      if (!dequeue()) return false;
+      this.db.insertRun({
+        id: runId,
+        projectId: project.id,
+        agentId: agent.id,
+        triggerEvent: req.triggerEvent,
+        promptSummary: req.instruction.slice(0, 240),
+        harness: agent.harness,
+        nativeSessionId: agent.nativeSessionId,
+        logPath,
+        hopCount,
+      });
 
-    this.db.updateAgent(agent.id, {
-      status: 'running',
-      lastError: null,
-      lastRunId: runId,
+      this.db.updateAgent(agent.id, {
+        status: 'running',
+        lastError: null,
+        lastRunId: runId,
+      });
+      return true;
     });
+    if (!claimed) return;
     this.activeRunIds.set(agent.id, runId);
     this.invalidate(project.id);
 
@@ -190,6 +241,7 @@ export class BlackboardEngine {
 
     try {
       const result = await driver.runTurn(turnReq);
+      if (this.stopping) return;
       this.activeRunIds.delete(agent.id);
 
       const latestAgent = this.db.getAgent(agent.id);
@@ -234,6 +286,7 @@ export class BlackboardEngine {
       }
       this.invalidate(project.id);
     } catch (err) {
+      if (this.stopping) return;
       this.activeRunIds.delete(agent.id);
       const message = err instanceof Error ? err.message : String(err);
       this.db.finishRun(runId, { status: 'failed', error: message });
@@ -301,40 +354,30 @@ export class BlackboardEngine {
     );
   }
 
-  handleProposalFrozen(proposal: Proposal, unlockedTasks: Task[]): void {
+  handleProposalFrozen(proposal: Proposal): void {
     this.invalidate(proposal.projectId);
-    const firstReady = unlockedTasks[0] ?? this.db.listTasks(proposal.projectId).find((t) => t.proposalId === proposal.id && t.status === 'ready');
-    if (!firstReady) {
-      this.notifyHuman(
-        proposal.projectId,
-        '方案已冻结',
-        `方案「${proposal.title}」已冻结，目前没有待唤醒的就绪任务。`
-      );
-      return;
+    const ready = this.db.listTasks(proposal.projectId).filter(t => t.proposalId === proposal.id && t.status === 'ready');
+    if (ready.length === 0) {
+      this.notifyHuman(proposal.projectId, '方案已冻结', `方案「${proposal.title}」目前没有就绪的任务。`);
     }
-    const execId =
-      firstReady.assigneeAgentId ??
-      proposal.executorAgentId ??
-      this.db.findAgentByRole(proposal.projectId, 'executor')?.id ??
-      null;
-    if (!execId) {
-      this.notifyHuman(
-        proposal.projectId,
-        '缺少 Executor',
-        `任务「${firstReady.title}」已就绪，但未指定执行 Agent。`
-      );
-      return;
-    }
+    this.dispatchTasks(ready, 'proposal.frozen', 0);
+  }
 
-    void this.wakeAgent({
-      projectId: proposal.projectId,
-      agentId: execId,
-      triggerEvent: 'proposal.frozen',
-      entityKind: 'task',
-      entityId: firstReady.id,
-      hopCount: 1,
-      instruction: `已冻结方案 ${proposal.id}（v${proposal.version}）解锁了任务 ${firstReady.id}（${firstReady.title}）。请先读取 bb_get_brief 与 bb_get_item(kind="task", id="${firstReady.id}") 及对应冻结方案。若需运行长时间实验，请后台启动进程并调用 bb_register_job 交给确定性 Watcher 监控后即可结束本轮休眠；若短任务直接完成，请调用 bb_update_task(status="awaiting_review", outcome=..., artifact_paths=[...])。`,
-    });
+  dispatchTasks(tasks: Task[], triggerEvent: string, previousHops: number): void {
+    for (const task of tasks) {
+      const proposal = task.proposalId ? this.db.getProposal(task.proposalId) : null;
+      const agentId = task.assigneeAgentId ?? proposal?.executorAgentId ??
+        this.db.findAgentByRole(task.projectId, 'executor')?.id;
+      if (!agentId) {
+        this.notifyHuman(task.projectId, '缺少 Executor', `请为就绪任务「${task.title}」指定执行 Agent。`);
+        continue;
+      }
+      void this.wakeAgent({
+        projectId: task.projectId, agentId, triggerEvent, entityKind: 'task', entityId: task.id,
+        hopCount: previousHops + 1,
+        instruction: `任务 ${task.id}（${task.title}）已就绪。请用 bb_get_item 读取任务及其所属方案并执行。长实验用 bb_register_job 登记，短任务完成后用 bb_update_task 提交 awaiting_review、结果与产物。`,
+      });
+    }
   }
 
   handleJobTerminal(job: Job, reason: 'completed' | 'failed' | 'timed_out'): void {
@@ -363,7 +406,7 @@ export class BlackboardEngine {
         entityId: job.id,
         payload: { taskId: task.id },
       });
-      this.handleTaskAwaitingReview(updated, 1);
+      this.handleTaskAwaitingReview(updated, job.originHopCount);
       return;
     }
 

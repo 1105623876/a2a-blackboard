@@ -25,16 +25,20 @@ export async function startBlackboardApp(opts?: {
   webDistDir?: string;
 }): Promise<AppRuntime> {
   const db = new BlackboardDB(opts?.homeDir);
-  const project = db.ensureDefaultProject(opts?.defaultWorkspaceDir ?? process.cwd());
-  syncProjectMirror(db, project.id);
 
   let engineRef!: BlackboardEngine;
-  const httpHandle = await startBlackboardHttpServer({
-    db,
-    getEngine: () => engineRef,
-    port: opts?.port,
-    webDistDir: opts?.webDistDir,
-  });
+  let httpHandle: Awaited<ReturnType<typeof startBlackboardHttpServer>>;
+  try {
+    db.acquireRuntimeLock();
+    const project = db.ensureDefaultProject(opts?.defaultWorkspaceDir ?? process.cwd());
+    syncProjectMirror(db, project.id);
+    httpHandle = await startBlackboardHttpServer({
+      db, getEngine: () => engineRef, port: opts?.port, webDistDir: opts?.webDistDir,
+    });
+  } catch (err) {
+    db.close();
+    throw err;
+  }
 
   const drivers = opts?.drivers ?? [new DroidDriver(), new CodexDriver(), new MockDriver()];
   engineRef = new BlackboardEngine({
@@ -53,7 +57,9 @@ export async function startBlackboardApp(opts?: {
     },
     opts?.watcherTickMs ?? 5000
   );
+  engineRef.recover();
   watcher.start();
+  let closed = false;
 
   return {
     db,
@@ -61,6 +67,9 @@ export async function startBlackboardApp(opts?: {
     watcher,
     port: httpHandle.port,
     close: async () => {
+      if (closed) return;
+      closed = true;
+      engineRef.stop();
       watcher.stop();
       await httpHandle.close();
       db.close();

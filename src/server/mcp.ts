@@ -6,6 +6,7 @@ import {
   BlackboardError,
   createOrUpdateDraftProposal,
   requestAmendment,
+  requireTaskInputs,
   submitProposalReview,
   updateTaskState,
 } from './state-machine.js';
@@ -138,7 +139,9 @@ export function executeBlackboardTool(
         const snap = db.getProjectSnapshot(projectId);
         if (!snap) throw new BlackboardError('NOT_FOUND', `Project not found: ${projectId}`);
 
-        const frozenProposal = snap.proposals.find((p) => p.status === 'frozen') ?? null;
+        const frozenProposals = snap.proposals.filter(p => p.status === 'frozen').map(p => ({
+          id: p.id, version: p.version, title: p.title, acceptanceCriteria: p.acceptanceCriteria, scopeBounds: p.scopeBounds,
+        }));
         const activeProposals = snap.proposals
           .filter((p) => ['draft', 'under_review', 'pending_approval', 'frozen'].includes(p.status))
           .slice(0, 5)
@@ -162,15 +165,8 @@ export function executeBlackboardTool(
               goal: snap.project.goal,
             },
             callerAgentId: ctx.agentId ?? null,
-            activeFrozenProposal: frozenProposal
-              ? {
-                  id: frozenProposal.id,
-                  version: frozenProposal.version,
-                  title: frozenProposal.title,
-                  acceptanceCriteria: frozenProposal.acceptanceCriteria,
-                  scopeBounds: frozenProposal.scopeBounds,
-                }
-              : null,
+            activeFrozenProposal: frozenProposals[0] ?? null,
+            frozenProposals,
             activeProposals,
             pendingAmendments: snap.amendments
               .filter((a) => a.status === 'pending')
@@ -178,6 +174,7 @@ export function executeBlackboardTool(
             tasks: snap.tasks.map((t) => ({
               id: t.id,
               title: t.title,
+              proposalId: t.proposalId,
               status: t.status,
               outcome: t.outcome,
               assigneeAgentId: t.assigneeAgentId,
@@ -189,6 +186,11 @@ export function executeBlackboardTool(
             openHumanRequests: snap.humanRequests
               .filter((h) => h.status === 'open')
               .map((h) => ({ id: h.id, topic: h.topic })),
+            recentDecisions: snap.humanRequests
+              .filter(h => h.status === 'resolved' && (!ctx.agentId || h.agentId === ctx.agentId))
+              .sort((a, b) => (b.resolvedAt ?? '').localeCompare(a.resolvedAt ?? ''))
+              .slice(0, 8)
+              .map(h => ({ id: h.id, topic: h.topic, resolution: h.resolution, taskId: h.taskId, proposalId: h.proposalId })),
             recentMessages: snap.messages.slice(0, 8).map((m) => ({
               id: m.id,
               from: m.fromAgentId,
@@ -239,7 +241,7 @@ export function executeBlackboardTool(
           requestReviewFrom: args.request_review_from,
         });
         if (reviewRequested) {
-          engine.handleProposalReviewRequested(proposal);
+          engine.handleProposalReviewRequested(proposal, engine.activeHopCount(ctx.agentId ?? agentId));
         } else {
           engine.invalidate(projectId);
         }
@@ -303,23 +305,24 @@ export function executeBlackboardTool(
       case 'bb_update_task': {
         const args = z.object(TOOL_SCHEMAS.bb_update_task).parse(rawArgs);
         const agentId = resolveAgentId(args.agent_id, ctx);
-        const { task, unlockedTasks } = updateTaskState(db, {
-          taskId: args.task_id,
-          actor: agentId,
-          status: args.status,
-          outcome: args.outcome,
-          summary: args.summary,
-          artifactPaths: args.artifact_paths,
+        return db.transaction(() => {
+          const { task, unlockedTasks } = updateTaskState(db, {
+            taskId: args.task_id,
+            actor: agentId,
+            status: args.status,
+            outcome: args.outcome,
+            summary: args.summary,
+            artifactPaths: args.artifact_paths,
+          });
+          const parentHops = engine.activeHopCount(ctx.agentId ?? agentId);
+          engine.dispatchTasks(unlockedTasks, 'task.dependencies_met', parentHops);
+          if (task.status === 'awaiting_review') {
+            engine.handleTaskAwaitingReview(task, parentHops);
+          } else {
+            engine.invalidate(task.projectId);
+          }
+          return { data: { task, unlockedTasks } };
         });
-        if (task.status === 'awaiting_review') {
-          const run = db.getAgent(agentId)?.lastRunId
-            ? db.getRun(db.getAgent(agentId)!.lastRunId!)
-            : null;
-          engine.handleTaskAwaitingReview(task, run?.hopCount ?? 0);
-        } else {
-          engine.invalidate(task.projectId);
-        }
-        return { data: { task, unlockedTasks } };
       }
 
       case 'bb_register_job': {
@@ -328,10 +331,12 @@ export function executeBlackboardTool(
         const task = db.getTask(args.task_id);
         if (!task) throw new BlackboardError('NOT_FOUND', `Task not found: ${args.task_id}`);
 
+        requireTaskInputs(db, task);
         const job = db.insertJob({
           projectId: task.projectId,
           taskId: task.id,
           registeredByAgentId: agentId,
+          originHopCount: engine.activeHopCount(ctx.agentId ?? agentId),
           pid: args.pid ?? null,
           command: args.command ?? null,
           logPath: args.log_path,

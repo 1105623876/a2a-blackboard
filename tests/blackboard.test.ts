@@ -100,6 +100,7 @@ test('proposal freeze locks mutations and amendment creates v+1 superseding old 
     assert.equal(newProposal.status, 'frozen');
     assert.equal(newProposal.parentProposalId, frozen.id);
     assert.equal(db.getProposal(frozen.id)?.status, 'superseded');
+    assert.equal(db.getTask(unlockedTasks[0].id)?.proposalId, newProposal.id);
   } finally {
     db.close();
     fs.rmSync(home, { recursive: true, force: true });
