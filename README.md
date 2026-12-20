@@ -119,3 +119,9 @@ pnpm test:web   # 构建后用 Playwright + Chromium 验证 Mock 黑板界面
 ## 路线图
 
 完整的架构分阶段推进计划见 [docs/ROADMAP.md](./docs/ROADMAP.md)。
+
+---
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License（MITNC-1.0）](./LICENSE)。
